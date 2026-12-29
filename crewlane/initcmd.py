@@ -6,10 +6,10 @@ import json
 import re
 from pathlib import Path
 
+from crewlane import gh
 from crewlane.config import load_config
-from crewlane.gh import GitHubError, get_client
-from crewlane.gitops import default_branch, repo_root
-from crewlane.identity import mark_label_ok
+from crewlane.gitops import default_branch, run_git
+from crewlane.status import BEGIN, END, splice_body
 
 
 TEMPLATES = Path(__file__).resolve().parent / "templates"
@@ -70,24 +70,20 @@ def _claude_md_hint(root: Path) -> str | None:
 
 
 def _splice_agents(path: Path, section: str) -> str:
-    begin = "<!-- crewlane:begin -->"
-    end = "<!-- crewlane:end -->"
     if not path.exists():
-        path.write_text(section.rstrip() + "\n", encoding="utf-8")
+        path.write_text(section, encoding="utf-8")
         return f"created {path} with the crewlane section"
     text = path.read_text(encoding="utf-8")
-    if begin in text and end in text:
-        start = text.index(begin)
-        stop = text.index(end) + len(end)
-        new = text[:start] + section.strip() + text[stop:]
+    if BEGIN in text and END in text:
+        text = splice_body(text, section.strip())
     else:
-        new = text.rstrip() + "\n\n" + section.strip() + "\n"
-    path.write_text(new, encoding="utf-8")
+        text = f"{text.rstrip()}\n\n{section}"
+    path.write_text(text, encoding="utf-8")
     return f"updated {path}"
 
 
 def run_init(force: bool = False) -> int:
-    root = repo_root()
+    root = Path(run_git(["rev-parse", "--show-toplevel"], None).stdout.strip())
     toml_text = (TEMPLATES / "crewlane.toml").read_text(encoding="utf-8")
     toml_text = toml_text.replace('base = "main"', f'base = "{default_branch(root)}"', 1)
     print(_write_if_needed(root / ".crewlane.toml", toml_text, force))
@@ -101,11 +97,9 @@ def run_init(force: bool = False) -> int:
     if hint:
         print(hint)
     try:
-        client = get_client()
-        client.ensure_label(cfg.label)
-        mark_label_ok(root)
+        gh.GhCli().ensure_label(cfg.label)
         print(f"label {cfg.label} is ready")
-    except GitHubError as exc:
+    except gh.GitHubError as exc:
         print(f"label not created: {exc}")
     print()
     print(SETUP)

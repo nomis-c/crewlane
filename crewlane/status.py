@@ -1,11 +1,11 @@
-"""Status dataclass and the PR-body block: render, parse, splice."""
+"""The status block in a PR description: render, parse, splice."""
 
 from __future__ import annotations
 
 import html
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
@@ -14,49 +14,15 @@ BEGIN = "<!-- crewlane:begin -->"
 END = "<!-- crewlane:end -->"
 DATA_RE = re.compile(r"<!-- crewlane:data (.*?) -->", re.DOTALL)
 
-STATE_ICONS = {
-    "active": "🟢 active",
-    "paused": "⏸ paused",
-    "done": "✅ done",
-    "inactive": "💤 inactive",
-}
+STATE_ICONS = {"active": "🟢 active", "paused": "⏸ paused", "done": "✅ done"}
 
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(microsecond=0)
 
 
-def format_heartbeat(value: str) -> str:
-    dt = parse_heartbeat(value) if value else utc_now()
-    return dt.strftime("%Y-%m-%d %H:%M UTC")
-
-
-def parse_heartbeat(value: str) -> datetime:
-    dt = datetime.fromisoformat(value.strip())
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
-
-
-def clean_goal(goal: str) -> str:
-    cleaned = "".join(ch for ch in goal if ch.isprintable() or ch in " \t")
-    cleaned = " ".join(cleaned.split())
-    return cleaned[:200]
-
-
-def visible_goal(goal: str) -> str:
-    return html.escape(clean_goal(goal), quote=False)
-
-
-def clean_path(path: str) -> str | None:
-    text = path.replace("\\", "/").strip()
-    if not text or text.startswith("/") or ".." in text.split("/"):
-        return None
-    return text
-
-
-def escape_json_text(payload: str) -> str:
-    return payload.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+def _one_line(text: str) -> str:
+    return " ".join("".join(ch for ch in text if ch.isprintable() or ch in " \t").split())
 
 
 @dataclass
@@ -64,151 +30,102 @@ class FileEntry:
     path: str
     status: str = "touched"
     ranges: list[list[int]] = field(default_factory=list)
-    count: int | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        data: dict[str, Any] = {"path": self.path, "status": self.status, "ranges": self.ranges}
-        if self.count is not None:
-            data["count"] = self.count
-        return data
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> FileEntry:
-        return cls(
-            path=str(data["path"]),
-            status=str(data.get("status", "touched")),
-            ranges=data.get("ranges") or [],
-            count=data.get("count"),
-        )
 
 
 @dataclass
 class Status:
     login: str
     goal: str
+    heartbeat: datetime
     state: str = "active"
-    heartbeat: str = ""
     role: str | None = None
     tool: str = "agent"
     base: str = "main"
     session: str = ""
     files: list[FileEntry] = field(default_factory=list)
+    hidden: int = 0  # files that did not fit into the block
 
-    def computed_state(self, stale_minutes: int) -> str:
-        if self.state != "active":
-            return self.state
-        if not self.heartbeat:
-            return "inactive"
-        age = (utc_now() - parse_heartbeat(self.heartbeat)).total_seconds()
-        if age > stale_minutes * 60:
-            return "inactive"
-        return "active"
+    def __post_init__(self) -> None:
+        self.goal = _one_line(self.goal)[:200]
 
-    def to_data(self, max_files: int = 50) -> dict[str, Any]:
-        kept: list[FileEntry] = []
-        for entry in self.files:
-            if entry.status == "more":
-                kept.append(entry)
-                continue
-            path = clean_path(entry.path)
-            if not path:
-                continue
-            kept.append(FileEntry(path=path, status=entry.status, ranges=entry.ranges, count=entry.count))
-        files = [entry.to_dict() for entry in kept[:max_files]]
-        if len(kept) > max_files:
-            files.append({"path": "...", "status": "more", "count": len(kept) - max_files, "ranges": []})
-        return {
-            "schema": 1,
-            "tool": self.tool,
-            "login": self.login,
-            "role": self.role,
-            "goal": clean_goal(self.goal),
-            "state": self.state if self.state in {"active", "paused", "done"} else "active",
-            "heartbeat": self.heartbeat or utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "base": self.base,
-            "session": self.session,
-            "files": files,
-        }
+    @property
+    def age(self) -> int:
+        """Seconds since the last heartbeat."""
+        return max(0, int((utc_now() - self.heartbeat).total_seconds()))
 
-    @classmethod
-    def from_data(cls, data: dict[str, Any]) -> Status:
-        return cls(
-            login=str(data.get("login") or ""),
-            goal=clean_goal(str(data.get("goal") or "")),
-            state=str(data.get("state") or "active"),
-            heartbeat=str(data.get("heartbeat") or ""),
-            role=data.get("role"),
-            tool=str(data.get("tool") or "agent"),
-            base=str(data.get("base") or "main"),
-            session=str(data.get("session") or ""),
-            files=[
-                FileEntry.from_dict(item)
-                for item in data.get("files") or []
-                if isinstance(item, dict) and "path" in item
-            ],
-        )
+    def shown_state(self, stale_minutes: int) -> str:
+        return "inactive" if self.state == "active" and self.age > stale_minutes * 60 else self.state
 
 
-def render_files(files: list[FileEntry]) -> str:
+def _render_files(files: list[FileEntry], hidden: int) -> str:
     parts = []
     for entry in files:
-        if entry.status == "more":
-            parts.append(f"… {entry.count} more")
-        elif entry.status == "planned":
-            parts.append(f"`{entry.path}` (planned)")
-        elif entry.ranges:
-            ranges = ", ".join(f"L{a}" if a == b else f"L{a}–{b}" for a, b in entry.ranges)
-            parts.append(f"`{entry.path}` {ranges}")
-        else:
-            parts.append(f"`{entry.path}`")
-    return " · ".join(parts) if parts else "—"
+        ranges = ", ".join(f"L{a}" if a == b else f"L{a}–{b}" for a, b in entry.ranges)
+        parts.append(f"`{entry.path}` {'(planned)' if entry.status == 'planned' else ranges}".rstrip())
+    if hidden:
+        parts.append(f"… {hidden} more")
+    return " · ".join(parts) or "—"
 
 
-def render_block(status: Status, max_files: int = 50, stale_minutes: int = 20) -> str:
-    data = status.to_data(max_files=max_files)
-    shown_state = status.computed_state(stale_minutes)
-    who = f"@{status.login}"
-    if status.role:
-        who += f" ({status.role})"
-    who += f" · {status.tool}"
-    icon = STATE_ICONS.get(shown_state, shown_state)
-    files = [FileEntry.from_dict(item) for item in data["files"]]
-    payload = escape_json_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
-    lines = [
-        BEGIN,
-        "### 🤖 Agent live",
-        "| | |",
-        "|---|---|",
-        f"| **Who** | {who} |",
-        f"| **Goal** | {visible_goal(status.goal)} |",
-        f"| **State** | {icon} · heartbeat {format_heartbeat(status.heartbeat)} |",
-        f"| **Files** | {render_files(files)} |",
-        f"<!-- crewlane:data {payload} -->",
-        END,
-    ]
-    return "\n".join(lines)
+def render_block(status: Status, max_files: int = 50) -> str:
+    files = status.files[:max_files]
+    hidden = len(status.files) - len(files)
+    data = asdict(status) | {
+        "schema": 1,
+        "heartbeat": f"{status.heartbeat:%Y-%m-%dT%H:%M:%SZ}",
+        "files": [asdict(entry) for entry in files],
+        "hidden": hidden,
+    }
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    payload = payload.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    role = f" ({status.role})" if status.role else ""
+    return "\n".join(
+        [
+            BEGIN,
+            "### 🤖 Agent live",
+            "| | |",
+            "|---|---|",
+            f"| **Who** | @{status.login}{role} · {status.tool} |",
+            f"| **Goal** | {html.escape(status.goal, quote=False)} |",
+            f"| **State** | {STATE_ICONS[status.state]} · heartbeat {status.heartbeat:%Y-%m-%d %H:%M} UTC |",
+            f"| **Files** | {_render_files(files, hidden)} |",
+            f"<!-- crewlane:data {payload} -->",
+            END,
+        ]
+    )
+
+
+def _from_data(data: dict[str, Any]) -> Status:
+    return Status(
+        login=_one_line(data["login"]),
+        goal=data["goal"],
+        heartbeat=datetime.fromisoformat(data["heartbeat"]).astimezone(timezone.utc),
+        state=_one_line(data["state"]),
+        role=_one_line(data["role"]) if data["role"] else None,
+        tool=data["tool"],
+        base=data["base"],
+        session=data["session"],
+        files=[
+            FileEntry(_one_line(item["path"]), item["status"], [[int(a), int(b)] for a, b in item["ranges"]])
+            for item in data["files"]
+        ],
+        hidden=int(data.get("hidden", 0)),
+    )
 
 
 def parse_block(body: str) -> Status | None:
-    if BEGIN not in body or END not in body:
-        return None
+    """The status in a PR description. Anyone can edit a description, so a block that does not add up is no block."""
     match = DATA_RE.search(body)
-    if not match:
+    if match is None or BEGIN not in body or END not in body:
         return None
     try:
-        data = json.loads(match.group(1))
-    except json.JSONDecodeError:
+        data = json.loads(match[1])
+        return _from_data(data) if data["schema"] == 1 else None
+    except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
         return None
-    if not isinstance(data, dict) or data.get("schema") != 1:
-        return None
-    return Status.from_data(data)
 
 
 def splice_body(existing: str, block: str) -> str:
     if BEGIN in existing and END in existing:
-        start = existing.index(BEGIN)
-        stop = existing.index(END) + len(END)
-        return existing[:start] + block + existing[stop:]
-    if not existing:
-        return block + "\n"
-    return block + "\n\n" + existing
+        return existing[: existing.index(BEGIN)] + block + existing[existing.index(END) + len(END) :]
+    return f"{block}\n\n{existing}" if existing else f"{block}\n"

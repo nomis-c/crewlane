@@ -1,17 +1,18 @@
 import io
 import json
 from pathlib import Path
+from threading import Thread
 
 import pytest
 
 from crewlane import bg
 from crewlane.board import fetch_board
 from crewlane.cli import main
-from crewlane.config import load_config
-from crewlane.gitops import current_branch
 from crewlane.hooks import run_hook
-from crewlane.state import load_state
-from conftest import live_pr
+from crewlane.status import FileEntry, parse_block, render_block
+from crewlane.workspace import Workspace
+from conftest import current_branch, git, live_pr
+from fake_github import FakePR
 
 
 def hook(repo: Path, monkeypatch, event: dict, capsys) -> tuple[int, str]:
@@ -40,7 +41,7 @@ def go_live(repo: Path, fake_gh, monkeypatch, capsys):
 
 def seed_other(repo: Path, fake_gh, path: str, ranges: list) -> None:
     fake_gh.seed_pr(live_pr(path, ranges))
-    fetch_board(fake_gh, load_config(repo), cwd=repo)
+    fetch_board(Workspace.open(repo), fake_gh)
 
 
 def test_not_live_denies(repo: Path, fake_gh, monkeypatch, capsys):
@@ -192,7 +193,7 @@ def test_background_sync_keeps_an_ack_made_meanwhile(repo: Path, fake_gh, monkey
 
     monkeypatch.setattr(bg, "current_findings", ack_in_between)
     assert bg.run_bg() == 0
-    assert "app/http.py|file|12" in load_state(repo, branch=current_branch(repo)).acks
+    assert "app/http.py|file|12" in Workspace.open(repo).session().acks
 
 
 @pytest.mark.parametrize("ignore_file", [".gitignore", ".git/info/exclude"])
@@ -201,3 +202,81 @@ def test_files_git_ignores_need_no_claim(repo: Path, fake_gh, monkeypatch, capsy
     for path in (".env", "my-editor/settings.json"):
         assert hook(repo, monkeypatch, edit_event(repo, path), capsys)[0] == 0
     assert hook(repo, monkeypatch, edit_event(repo, "README.md"), capsys)[0] == 2
+
+
+@pytest.mark.parametrize(("good", "damaged"), [('"2026-12-18T13:04:00Z"', '"soon"'), ("[[1,1]]", '["x"]')])
+def test_one_damaged_pr_does_not_disarm_the_gate(repo: Path, fake_gh, monkeypatch, capsys, good, damaged):
+    go_live(repo, fake_gh, monkeypatch, capsys)
+    broken = live_pr("README.md", [[1, 1]], number=13, login="eve")
+    broken.body = broken.body.replace(good, damaged)
+    assert damaged in broken.body
+    fake_gh.seed_pr(broken)
+    seed_other(repo, fake_gh, "app/http.py", [[40, 50]])
+    assert hook(repo, monkeypatch, replace_event(repo, "line 45\n", "mine\n"), capsys)[0] == 2
+    assert main(["board"]) == 0
+
+
+def test_the_gate_knows_every_file_of_a_large_pr(repo: Path, fake_gh, monkeypatch, capsys):
+    go_live(repo, fake_gh, monkeypatch, capsys)
+    status = parse_block(live_pr("app/http.py", [[40, 50]]).body)
+    status.files = [FileEntry(f"f{i}.py") for i in range(70)] + status.files
+    fake_gh.seed_pr(FakePR(12, "agent/bob/work", render_block(status, max_files=100), labels=["agent-live"]))
+    fetch_board(Workspace.open(repo), fake_gh)
+    assert hook(repo, monkeypatch, replace_event(repo, "line 45\n", "mine\n"), capsys)[0] == 2
+
+
+def test_a_failing_gate_is_logged(repo: Path, fake_gh, monkeypatch, capsys):
+    go_live(repo, fake_gh, monkeypatch, capsys)
+    monkeypatch.setattr("crewlane.hooks.cached_board", lambda ws: 1 / 0)
+    assert hook(repo, monkeypatch, edit_event(repo, "README.md"), capsys)[0] == 0
+    assert "ZeroDivisionError" in (repo / ".git/crewlane/bg.log").read_text(encoding="utf-8")
+
+
+def test_a_broken_config_is_reported(repo: Path, fake_gh, monkeypatch, capsys):
+    (repo / ".crewlane.toml").write_text("broken = = toml", encoding="utf-8")
+    assert hook(repo, monkeypatch, edit_event(repo, "README.md"), capsys)[0] == 0
+    assert bg.run_bg() == 0
+    assert (repo / ".git/crewlane/bg.log").read_text(encoding="utf-8").count(".crewlane.toml") == 2
+    assert main(["board"]) == 1
+    assert ".crewlane.toml" in capsys.readouterr().err
+
+
+def test_switching_branches_keeps_the_session(repo: Path, fake_gh, monkeypatch, capsys):
+    go_live(repo, fake_gh, monkeypatch, capsys)
+    first = current_branch(repo)
+    git(repo, "checkout", "main")
+    assert main(["claim", "something else"]) == 0
+    git(repo, "checkout", first)
+    session = Workspace.open(repo).session()
+    assert (session.live, session.pr, session.goal) == (True, 1, "edit http")
+
+
+def during_publish(fake_gh, *command: str) -> None:
+    """Run a command at the moment another one has read the PR and is about to write it."""
+    real = fake_gh.pr_body
+
+    def pr_body(number: int) -> str:
+        fake_gh.pr_body = real
+        threads.append(Thread(target=main, args=(list(command),)))
+        threads[-1].start()
+        threads[-1].join(timeout=0.5)
+        return real(number)
+
+    threads: list[Thread] = []
+    fake_gh.pr_body = pr_body
+    assert main(["sync"]) == 0
+    threads[0].join()
+
+
+def test_a_release_during_a_sync_is_not_undone(repo: Path, fake_gh, monkeypatch, capsys):
+    go_live(repo, fake_gh, monkeypatch, capsys)
+    during_publish(fake_gh, "release", "--pause")
+    assert not Workspace.open(repo).session().live
+    assert parse_block(fake_gh.prs[1].body).state == "paused"
+
+
+def test_an_ack_during_a_sync_is_kept(repo: Path, fake_gh, monkeypatch, capsys):
+    go_live(repo, fake_gh, monkeypatch, capsys)
+    seed_other(repo, fake_gh, "README.md", [[1, 1]])
+    during_publish(fake_gh, "ack", "README.md")
+    assert Workspace.open(repo).session().acks == ["README.md|file|12"]

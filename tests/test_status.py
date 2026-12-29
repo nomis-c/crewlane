@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 from crewlane.status import Status, parse_block, render_block, splice_body, FileEntry
 
 
@@ -7,7 +9,7 @@ def _status(**kwargs) -> Status:
         role="B",
         goal="Web search with retries and disk cache",
         state="active",
-        heartbeat="2026-12-18T13:04:00Z",
+        heartbeat=datetime(2026, 12, 18, 13, 4, tzinfo=timezone.utc),
         files=[
             FileEntry(path="app/http.py", status="touched", ranges=[[40, 88]]),
             FileEntry(path="app/search.py", status="planned", ranges=[]),

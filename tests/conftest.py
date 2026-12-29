@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from crewlane.gh import FakeGitHub, PullRequest, set_client_factory
 from crewlane.status import FileEntry, Status, render_block
+from fake_github import FakeGitHub, FakePR
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -22,6 +23,10 @@ def git(cwd: Path, *args: str) -> str:
     return proc.stdout
 
 
+def current_branch(cwd: Path) -> str:
+    return git(cwd, "branch", "--show-current").strip()
+
+
 def live_pr(
     path: str,
     ranges: list,
@@ -29,25 +34,15 @@ def live_pr(
     number: int = 12,
     login: str = "bob",
     head: str = "agent/bob/work",
-) -> PullRequest:
+) -> FakePR:
     """Another person's live PR, as their crewlane publishes it."""
     status = Status(
         login=login,
         goal=f"{login} work",
-        heartbeat="2026-12-18T13:04:00Z",
+        heartbeat=datetime(2026, 12, 18, 13, 4, tzinfo=timezone.utc),
         files=[FileEntry(path=path, status="touched", ranges=ranges)],
     )
-    return PullRequest(
-        number=number,
-        title=f"[agent] {login}",
-        url=f"https://github.com/acme/demo/pull/{number}",
-        is_draft=True,
-        head=head,
-        base="main",
-        body=render_block(status),
-        author=login,
-        labels=["agent-live"],
-    )
+    return FakePR(number, head, render_block(status), title=f"[agent] {login}", labels=["agent-live"])
 
 
 @pytest.fixture(autouse=True)
@@ -86,8 +81,7 @@ def repo(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def fake_gh():
-    client = FakeGitHub(login="alice", owner="acme", name="demo")
-    set_client_factory(lambda: client)
-    yield client
-    set_client_factory(None)
+def fake_gh(monkeypatch):
+    client = FakeGitHub()
+    monkeypatch.setattr("crewlane.gh.GhCli", lambda: client)
+    return client

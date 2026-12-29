@@ -2,12 +2,13 @@ from pathlib import Path
 
 import pytest
 
+from crewlane.board import current_board
 from crewlane.cli import main
 from crewlane.gh import GitHubError
-from crewlane.gitops import current_branch
-from crewlane.state import load_state
 from crewlane.status import parse_block
-from conftest import git
+from crewlane.workspace import Workspace
+from conftest import current_branch, git, live_pr
+from fake_github import FakePR
 
 
 def run_cli(repo: Path, monkeypatch, *args: str) -> int:
@@ -65,7 +66,7 @@ def test_second_claim_updates_goal(repo: Path, fake_gh, monkeypatch):
 def test_merged_pr_asks_to_restart(repo: Path, fake_gh, monkeypatch, capsys):
     assert run_cli(repo, monkeypatch, "claim", "done work") == 0
     pr = next(iter(fake_gh.prs.values()))
-    pr.state = "MERGED"
+    pr.open = False
     code = run_cli(repo, monkeypatch, "claim", "again")
     assert code == 1
     err = capsys.readouterr().err
@@ -75,20 +76,20 @@ def test_merged_pr_asks_to_restart(repo: Path, fake_gh, monkeypatch, capsys):
 def test_claiming_a_merged_goal_again_opens_a_new_pr(repo: Path, fake_gh, monkeypatch):
     assert run_cli(repo, monkeypatch, "claim", "Web search") == 0
     branch = current_branch(repo)
-    fake_gh.pr_for_branch(branch).state = "MERGED"
+    fake_gh.pr_for_branch(branch).open = False
     git(repo, "checkout", "main")
     git(repo, "push", "origin", "--delete", branch)
     git(repo, "branch", "-D", branch)
 
     assert run_cli(repo, monkeypatch, "claim", "Web search") == 0
     assert current_branch(repo) == branch
-    assert fake_gh.pr_for_branch(branch).state == "OPEN"
+    assert fake_gh.pr_for_branch(branch).open
 
 
 def test_release_pause_stays_paused(repo: Path, fake_gh, monkeypatch):
     assert run_cli(repo, monkeypatch, "claim", "pause me") == 0
     assert run_cli(repo, monkeypatch, "release", "--pause") == 0
-    state = load_state(repo, branch=current_branch(repo))
+    state = Workspace.open(repo).session()
     assert state.live is False
     pr = fake_gh.pr_for_branch(current_branch(repo))
     assert pr is not None
@@ -118,7 +119,7 @@ def test_unrelated_create_error_is_not_retried(repo: Path, fake_gh, monkeypatch,
 def test_branch_switch_starts_fresh(repo: Path, fake_gh, monkeypatch):
     assert run_cli(repo, monkeypatch, "claim", "first goal", "--files", "a.py") == 0
     git(repo, "checkout", "main")
-    session = load_state(repo, branch="main")
+    session = Workspace.open(repo).session()
     assert session.live is False
     assert session.goal == ""
     assert session.planned == []
@@ -128,3 +129,63 @@ def test_help_works():
     with pytest.raises(SystemExit) as exc:
         main(["--help"])
     assert exc.value.code == 0
+
+
+def test_a_merged_pr_from_main_does_not_block_claiming(repo: Path, fake_gh, monkeypatch):
+    fake_gh.seed_pr(FakePR(5, "main", open=False))
+    assert run_cli(repo, monkeypatch, "claim", "my task") == 0
+
+
+def test_a_fork_branch_of_the_same_name_is_left_alone(repo: Path, fake_gh, monkeypatch):
+    git(repo, "checkout", "-b", "patch-1")
+    fake_gh.seed_pr(FakePR(6, "patch-1", body="Fixes a typo.", from_fork=True))
+    assert run_cli(repo, monkeypatch, "claim", "my task") == 0
+    assert (fake_gh.prs[6].body, fake_gh.prs[6].labels) == ("Fixes a typo.", [])
+    assert parse_block(fake_gh.prs[7].body).goal == "my task"
+
+
+def test_a_branch_started_from_origin_main_is_pushed(repo: Path, fake_gh, monkeypatch):
+    git(repo, "checkout", "-b", "feature", "--track", "origin/main")
+    git(repo, "commit", "--allow-empty", "-m", "work")
+    assert run_cli(repo, monkeypatch, "claim", "my task") == 0
+    assert "refs/heads/feature" in git(repo, "ls-remote", "origin")
+
+
+def test_state_files_of_an_older_version(repo: Path, fake_gh):
+    (repo / ".git/crewlane").mkdir()
+    (repo / ".git/crewlane/me.json").write_text('{"login": "alice", "repo": "acme/demo", "label_ok": true}', encoding="utf-8")
+    (repo / ".git/crewlane/board.json").write_text('{"fetched_at": 9e9, "entries": []}', encoding="utf-8")
+    fake_gh.seed_pr(live_pr("README.md", [[1, 1]]))
+    ws = Workspace.open(repo)
+    assert (ws.login, ws.repo) == ("alice", "acme/demo")
+    assert [entry.number for entry in current_board(ws, fake_gh, max_age=10)] == [12]
+
+
+def test_a_new_label_in_the_config_is_created(repo: Path, fake_gh, monkeypatch):
+    assert run_cli(repo, monkeypatch, "init") == 0
+    (repo / ".crewlane.toml").write_text('label = "live-now"\n', encoding="utf-8")
+    assert run_cli(repo, monkeypatch, "claim", "g") == 0
+    assert "live-now" in fake_gh.labels
+
+
+@pytest.mark.parametrize("spelling", ["app/http.py", "./app/http.py", "app\\http.py", "{repo}/app/http.py"])
+def test_every_spelling_of_a_path_is_the_same_file(repo: Path, fake_gh, monkeypatch, spelling):
+    path = spelling.format(repo=repo)
+    fake_gh.seed_pr(live_pr("app/http.py", [[40, 50]]))
+    assert run_cli(repo, monkeypatch, "claim", "g", "--files", path) == 10
+    assert run_cli(repo, monkeypatch, "check", path) == 10
+    assert run_cli(repo, monkeypatch, "ack", path) == 0
+    assert Workspace.open(repo).session().acks == ["app/http.py|file|12"]
+
+
+@pytest.mark.parametrize("path", ["http.py", "app/http.py"])
+def test_paths_work_from_a_subfolder(repo: Path, fake_gh, monkeypatch, path):
+    fake_gh.seed_pr(live_pr("app/http.py", [[40, 50]]))
+    assert run_cli(repo, monkeypatch, "claim", "g") == 0
+    assert run_cli(repo / "app", monkeypatch, "check", path) == 10
+
+
+def test_a_path_outside_the_repo_is_an_error(repo: Path, fake_gh, monkeypatch, capsys):
+    assert run_cli(repo, monkeypatch, "claim", "g") == 0
+    assert run_cli(repo, monkeypatch, "check", "/etc/hosts") == 1
+    assert "outside this repo" in capsys.readouterr().err

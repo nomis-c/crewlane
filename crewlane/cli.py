@@ -7,62 +7,57 @@ import json
 import re
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
+from crewlane import gh
 from crewlane.bg import run_bg
-from crewlane.board import fetch_board, format_board_lines, refresh_if_stale
+from crewlane.board import current_board, fetch_board, format_board_lines
 from crewlane.ci import run_ci
-from crewlane.config import load_config
-from crewlane.findings import publish_findings
-from crewlane.gh import GitHubError, get_client
+from crewlane.config import ConfigError
+from crewlane.findings import exit_code, format_findings, publish_findings
 from crewlane.gitops import (
     GitError,
     branch_exists,
     commits_ahead,
-    current_branch,
     empty_start_commit,
     fetch_base,
-    has_upstream,
-    origin_url,
+    has_origin,
     push_branch,
-    repo_root,
     switch_new_branch,
 )
 from crewlane.hooks import run_hook
-from crewlane.identity import mark_label_ok, resolve_identity
 from crewlane.initcmd import run_init
-from crewlane.overlap import Finding, format_findings, worst_level
-from crewlane.session import (
-    collect_files,
-    create_agent_pr,
-    current_findings,
-    publish,
-    render_status,
-    tracked_paths,
-)
-from crewlane.state import load_state, save_state
-from crewlane.status import FileEntry
+from crewlane.session import current_findings, publish
+from crewlane.workspace import Workspace
 
 
 class CliError(RuntimeError):
     pass
 
 
-def _root() -> Path:
+def _open() -> tuple[Workspace, gh.GhCli]:
     try:
-        root = repo_root()
-        origin_url(root)
-        return root
-    except GitError as exc:
-        raise CliError("not inside a git repo with a GitHub origin") from exc
+        ws = Workspace.open()
+    except GitError:
+        ws = None
+    if ws is None or not has_origin(ws.root):
+        raise CliError("not inside a git repo with a GitHub origin")
+    client = gh.GhCli()
+    return ws.identified(client), client
 
 
-def _context():
-    root = _root()
-    cfg = load_config(root)
-    client = get_client()
-    ident = resolve_identity(client, cfg, cwd=root)
-    return root, cfg, client, ident
+def _repo_paths(ws: Workspace, args: list[str]) -> list[str]:
+    """Paths as git names them. The gate prints them from the repo root, so that works from every folder."""
+    paths = []
+    for arg in args:
+        path = ws.repo_path(arg, Path.cwd())
+        if path is None or not (ws.root / path).exists():
+            path = ws.repo_path(arg)
+        if path is None:
+            raise CliError(f"{arg} is outside this repo")
+        paths.append(path)
+    return paths
 
 
 def slugify(goal: str) -> str:
@@ -70,245 +65,181 @@ def slugify(goal: str) -> str:
     return (slug or "work")[:40]
 
 
-def unique_branch(prefix: str, login: str, slug: str, root: Path) -> str:
-    base = f"{prefix}{login}/{slug}"
+def unique_branch(base: str, ws: Workspace) -> str:
     name = base
     n = 2
-    while branch_exists(name, cwd=root) or branch_exists(name, cwd=root, remote=True):
+    while branch_exists(name, ws.root) or branch_exists(name, ws.root, remote=True):
         suffix = f"-{n}"
         name = base[: 80 - len(suffix)] + suffix
         n += 1
     return name
 
 
-def exit_for_findings(findings: list[Finding]) -> int:
-    level = worst_level(findings)
-    if level == "WARNING":
-        return 20
-    if level == "HINT":
-        return 10
-    return 0
+def _start_branch(ws: Workspace, goal: str) -> Workspace:
+    branch = unique_branch(f"{ws.cfg.branch_prefix}{ws.login}/{slugify(goal)}", ws)
+    switch_new_branch(branch, ws.root)
+    return replace(ws, branch=branch)
 
 
-def _report_findings(session, findings: list[Finding]) -> None:
-    for path in tracked_paths(session):
-        path_findings = [f for f in findings if f.path == path]
-        if path_findings:
-            print("\n".join(format_findings(path, path_findings)))
+def _open_pr(ws: Workspace, client: gh.GhCli, goal: str) -> gh.BranchPR:
+    """Open a draft PR, or a normal one where the repo has no drafts. publish() writes the description."""
+    client.ensure_label(ws.cfg.label)
+    pr = {"base": ws.cfg.base, "head": ws.branch, "label": ws.cfg.label}
+    try:
+        return client.create_pr(**pr, title=f"[agent] {goal[:60]}", draft=True)
+    except gh.GitHubError as exc:
+        if "draft" not in str(exc).lower():
+            raise
+    return client.create_pr(**pr, title=f"[agent WIP] {goal[:60]}", draft=False)
 
 
 def cmd_claim(args: argparse.Namespace) -> int:
-    root, cfg, client, ident = _context()
+    ws, client = _open()
+    planned = _repo_paths(ws, args.files)
     try:
-        fetch_base(cfg.base, cwd=root)
+        fetch_base(ws.cfg.base, ws.root)
     except GitError:
         pass
 
-    branch = current_branch(root)
-    session = load_state(root, branch=branch)
-    existing = client.pr_for_branch(branch)
-
-    if existing and existing.state in {"MERGED", "CLOSED"}:
-        raise CliError(
-            f"PR #{existing.number} of this branch is already merged/closed. "
-            f"Run: git switch {cfg.base} && git pull, then claim again."
-        )
-
-    if branch == cfg.base:
-        slug = slugify(args.goal)
-        new_branch = unique_branch(cfg.branch_prefix, ident["login"], slug, root)
-        switch_new_branch(new_branch, cwd=root)
-        branch = new_branch
-        session = load_state(root, branch=branch)
-        existing = None
-
-    if commits_ahead(f"origin/{cfg.base}", cwd=root) == 0:
-        empty_start_commit(branch, args.goal, cwd=root)
-        push_branch(branch, cwd=root)
-    elif not has_upstream(root):
-        push_branch(branch, cwd=root)
-
-    if not ident["label_ok"]:
-        client.ensure_label(cfg.label)
-        mark_label_ok(root)
-
-    session.branch = branch
-    session.goal = args.goal
-    session.planned = [p.replace("\\", "/") for p in args.files] or session.planned
-    session.published = "active"
-    if existing is None:
-        block = render_status(
-            cfg,
-            ident,
-            session,
-            [FileEntry(path=p, status="planned", ranges=[]) for p in session.planned],
-        )
-        existing = create_agent_pr(
-            client,
-            base=cfg.base,
-            head=branch,
-            goal=args.goal,
-            body=block + "\n",
-            label=cfg.label,
-        )
-    if cfg.label not in existing.labels:
-        client.add_label(existing.number, cfg.label)
-
-    session.pr = existing.number
-    publish(client, cfg, ident, session, root)
-    save_state(session, root)
-
-    board = fetch_board(client, cfg, cwd=root)
-    print(existing.url)
-    others = [e for e in board if e.number != existing.number]
-    if others:
-        print("other live agents:")
-        for line in format_board_lines(others, cfg):
-            print(line)
+    if ws.branch == ws.cfg.base:
+        ws = _start_branch(ws, args.goal)
+        pr = None
     else:
-        print("other live agents: none")
-
-    findings = current_findings(cfg, ident, session, board, tracked_paths(session))
-    _report_findings(session, findings)
-    if findings:
-        keys, _ = publish_findings(
-            client,
-            own_pr=existing.number,
-            own_login=ident["login"],
-            findings=findings,
-            commented_keys=session.commented_keys,
+        pr = client.pr_for_branch(ws.branch)
+    if pr and not pr.open:
+        raise CliError(
+            f"PR #{pr.number} of this branch is already merged/closed. "
+            f"Run: git switch {ws.cfg.base} && git pull, then claim again."
         )
-        session.commented_keys = keys
-        save_state(session, root)
-    return exit_for_findings(findings)
+
+    nothing_yet = commits_ahead(f"origin/{ws.cfg.base}", ws.root) == 0
+    if nothing_yet:
+        empty_start_commit(ws.branch, args.goal, ws.root)
+    if nothing_yet or not branch_exists(ws.branch, ws.root, remote=True):
+        push_branch(ws.branch, ws.root)
+
+    if pr is None:
+        pr = _open_pr(ws, client, args.goal)
+    elif ws.cfg.label not in pr.labels:
+        client.ensure_label(ws.cfg.label)
+        client.add_label(pr.number, ws.cfg.label)
+
+    with ws.edit_session() as session:
+        session.pr = pr.number
+        session.goal = args.goal
+        session.planned = planned or session.planned
+        session.published = "active"
+    publish(ws, client)
+
+    board = fetch_board(ws, client)
+    print(pr.url)
+    others = format_board_lines([entry for entry in board if entry.number != pr.number], ws.cfg.stale_minutes)
+    print("\n".join(["other live agents:", *others]) if others else "other live agents: none")
+
+    findings = current_findings(ws, board)
+    for path in dict.fromkeys(f.path for f in findings):
+        print("\n".join(format_findings(path, [f for f in findings if f.path == path])))
+    publish_findings(ws, client, findings)
+    return exit_code(findings)
 
 
 def cmd_board(args: argparse.Namespace) -> int:
-    root, cfg, client, ident = _context()
-    entries = fetch_board(client, cfg, cwd=root)
-    session = load_state(root, branch=current_branch(root))
+    ws, client = _open()
+    entries = fetch_board(ws, client)
+    own_pr = ws.session().pr
     if args.json:
-        payload = []
-        for entry in entries:
-            payload.append(
-                {
-                    "number": entry.number,
-                    "login": entry.status.login,
-                    "role": entry.status.role,
-                    "state": entry.computed_state(cfg.stale_minutes),
-                    "goal": entry.status.goal,
-                    "files": [f.to_dict() for f in entry.status.files],
-                    "you": entry.number == session.pr,
-                }
-            )
+        payload = [
+            {
+                "number": entry.number,
+                "login": entry.status.login,
+                "role": entry.status.role,
+                "state": entry.status.shown_state(ws.cfg.stale_minutes),
+                "goal": entry.status.goal,
+                "files": [vars(item) for item in entry.status.files],
+                "you": entry.number == own_pr,
+            }
+            for entry in entries
+        ]
         print(json.dumps(payload, indent=2))
-    else:
-        if not entries:
-            print("no live agents")
-        for line in format_board_lines(entries, cfg, own_pr=session.pr):
-            print(line)
-        print(f"https://github.com/{ident['repo']}/pulls?q=is%3Apr+is%3Aopen+label%3A{cfg.label}")
+        return 0
+    print("\n".join(format_board_lines(entries, ws.cfg.stale_minutes, own_pr)) or "no live agents")
+    print(f"https://github.com/{ws.repo}/pulls?q=is%3Apr+is%3Aopen+label%3A{ws.cfg.label}")
     return 0
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
-    root, cfg, client, ident = _context()
-    session = load_state(root, branch=current_branch(root))
+    ws, client = _open()
+    session = ws.session()
     if not session.live:
         if not args.quiet:
             print("not live")
         return 0
-    if args.if_due and time.time() - session.last_sync < cfg.sync_interval:
+    if args.if_due and time.time() - session.last_sync < ws.cfg.sync_interval:
         return 0
     if time.time() - session.last_fetch > 600:
         try:
-            fetch_base(cfg.base, cwd=root)
-            session.last_fetch = time.time()
+            fetch_base(ws.cfg.base, ws.root)
+            with ws.edit_session() as stored:
+                stored.last_fetch = time.time()
         except GitError:
             pass
-    publish(client, cfg, ident, session, root)
-    save_state(session, root)
+    publish(ws, client)
     if not args.quiet:
         print(f"synced PR #{session.pr}")
     return 0
 
 
 def cmd_release(args: argparse.Namespace) -> int:
-    root, cfg, client, ident = _context()
-    session = load_state(root, branch=current_branch(root))
-    if not session.pr:
+    ws, client = _open()
+    if not ws.session().pr:
         if not args.quiet:
             print("not live")
         return 0
-    session.published = "done" if args.done else "paused"
-    publish(client, cfg, ident, session, root)
+    with ws.edit_session() as session:
+        session.published = "done" if args.done else "paused"
+    publish(ws, client)
     if args.done:
         client.mark_ready(session.pr)
-    save_state(session, root)
     if not args.quiet:
         print(f"PR #{session.pr} is {session.published}")
     return 0
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    root, cfg, client, ident = _context()
-    session = load_state(root, branch=current_branch(root))
-    board = refresh_if_stale(client, cfg, max_age=10, cwd=root)
-    collect_files(cfg, session, root)
-    save_state(session, root)
-    if not session.live:
+    ws, client = _open()
+    if not ws.session().live:
         print("not live")
         print('Run: crewlane claim "<one sentence goal>" --files <files you plan to change>')
         return 30
-    all_findings: list[Finding] = []
-    payload = []
-    for path in args.paths:
-        findings = current_findings(cfg, ident, session, board, [path], include_pending=True)
-        all_findings.extend(findings)
-        if args.json:
-            payload.append(
-                {
-                    "path": path,
-                    "findings": [
-                        {
-                            "kind": f.kind,
-                            "level": f.level,
-                            "message": f.message,
-                            "pr": f.pr_number,
-                            "key": f.key,
-                        }
-                        for f in findings
-                    ],
-                }
-            )
-        else:
-            print("\n".join(format_findings(path, findings)))
+    board = current_board(ws, client, max_age=10)
+    by_path = {path: current_findings(ws, board, [path]) for path in _repo_paths(ws, args.paths)}
     if args.json:
+        payload = [
+            {
+                "path": path,
+                "findings": [
+                    {"kind": f.kind, "level": f.level.name, "message": f.text, "pr": f.pr_number or None, "key": f.key}
+                    for f in findings
+                ],
+            }
+            for path, findings in by_path.items()
+        ]
         print(json.dumps(payload, indent=2))
-    if all_findings and session.pr:
-        keys, action = publish_findings(
-            client,
-            own_pr=session.pr,
-            own_login=ident["login"],
-            findings=all_findings,
-            commented_keys=session.commented_keys,
-        )
-        session.commented_keys = keys
-        save_state(session, root)
-        if action == "created" and not args.json:
-            print(f"posted findings comment on PR #{session.pr}")
-    return exit_for_findings(all_findings)
+    else:
+        for path, findings in by_path.items():
+            print("\n".join(format_findings(path, findings)))
+    if publish_findings(ws, client, current_findings(ws, board)) and not args.json:
+        print(f"posted findings comment on PR #{ws.session().pr}")
+    return exit_code([f for findings in by_path.values() for f in findings])
 
 
 def cmd_ack(args: argparse.Namespace) -> int:
-    root, cfg, client, ident = _context()
-    session = load_state(root, branch=current_branch(root))
-    board = refresh_if_stale(client, cfg, max_age=10, cwd=root)
-    for finding in current_findings(cfg, ident, session, board, args.paths, include_pending=True):
-        if finding.key not in session.acks:
-            session.acks.append(finding.key)
-    save_state(session, root)
-    print("acknowledged: " + ", ".join(args.paths))
+    ws, client = _open()
+    paths = _repo_paths(ws, args.paths)
+    findings = current_findings(ws, current_board(ws, client, max_age=10), paths)
+    with ws.edit_session() as session:
+        session.acks = list(dict.fromkeys([*session.acks, *(f.key for f in findings)]))
+    print("acknowledged: " + ", ".join(paths))
     return 0
 
 
@@ -381,11 +312,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (CliError, GitError, GitHubError) as exc:
+    except (CliError, ConfigError, GitError, gh.GitHubError) as exc:
         print(exc, file=sys.stderr)
         return 1
     except BrokenPipeError:

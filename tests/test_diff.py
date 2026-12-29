@@ -57,7 +57,7 @@ def test_deletion_and_untracked_and_ignore(repo: Path):
     assert "app/http.py" in touched
     assert touched["scratch.txt"] == []
     assert "pdocs/secret.md" not in touched
-    assert touched["README.md"] == [[1, 999999]]
+    assert touched["README.md"] == [[1, 1]]
 
 
 def test_rename_uses_old_path(repo: Path):
@@ -68,7 +68,7 @@ def test_rename_uses_old_path(repo: Path):
 
 @pytest.mark.parametrize(
     ("path", "pattern"),
-    [(".env", ".env"), (".idea/workspace.xml", ".idea/**"), (".grok/hooks/crewlane.json", ".grok/**"), ("./data/x.csv", "data/**")],
+    [(".env", ".env"), (".idea/workspace.xml", ".idea/**"), (".grok/hooks/crewlane.json", ".grok/**")],
 )
 def test_ignore_matches_dot_paths(path, pattern):
     assert path_ignored(path, [pattern])
@@ -103,3 +103,35 @@ def test_default_ignore_names_no_project_specific_folders(path):
 
 def test_pattern_with_a_slash_stays_anchored():
     assert not path_ignored("lib/docs/a.md", ["docs/**"])
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "diff.noprefix=true",
+        "diff.mnemonicPrefix=true",
+        "diff.srcPrefix=x/",
+        "diff.interHunkContext=20",
+        "diff.renames=copies",
+        "diff.external=false",
+        "diff.upper.textconv=wc -c",
+        "color.ui=always",
+    ],
+)
+def test_git_settings_of_the_user_do_not_matter(repo: Path, setting):
+    git(repo, "config", *setting.split("=", 1))
+    (repo / ".git/info/attributes").write_text("*.py diff=upper\n", encoding="utf-8")
+    http = repo / "app/http.py"
+    http.write_text(http.read_text(encoding="utf-8").replace("line 40\n", "x\n").replace("line 50\n", "x\n"), encoding="utf-8")
+    assert touched_files("main", [], cwd=repo) == {"app/http.py": [[40, 40], [50, 50]]}
+
+
+def test_names_and_text_that_are_not_ascii(repo: Path):
+    (repo / "bär.py").write_text("1\n2\n3\n", encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "umlaut")
+    git(repo, "push", "origin", "main")
+    (repo / "README.md").write_bytes(b"caf\xe9\n")  # Latin-1, not UTF-8
+    (repo / "bär.py").write_text("1\n2\nx\n", encoding="utf-8")
+    (repo / "neu ü.py").write_text("n\n", encoding="utf-8")
+    assert touched_files("main", [], cwd=repo) == {"README.md": [[1, 1]], "bär.py": [[3, 3]], "neu ü.py": []}

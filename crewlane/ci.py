@@ -2,71 +2,44 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from itertools import combinations
 
+from crewlane import gh
 from crewlane.board import fetch_board
-from crewlane.config import load_config
-from crewlane.findings import upsert_marked_comment
-from crewlane.gh import get_client
-from crewlane.gitops import fetch_all_heads, merge_tree_conflicts, repo_root
+from crewlane.findings import upsert_comment
+from crewlane.gitops import branch_exists, fetch_all_heads, merge_tree_conflicts
+from crewlane.workspace import Workspace
 
 
 MARKER = "<!-- crewlane:conflicts -->"
 
 
-def _comment_body(rows: list[tuple[str, list[str]]], base: str) -> str:
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    lines = [MARKER]
+def _comment(rows: list[tuple[str, list[str]]], base: str) -> str:
     if not rows:
-        lines.append(f"✅ No merge conflicts with {base} or other live agent PRs.")
-    else:
-        lines.append("| with | files |")
-        lines.append("|---|---|")
-        for label, files in rows:
-            file_text = ", ".join(f"`{name}`" for name in files)
-            lines.append(f"| {label} | {file_text} |")
-    lines.append("")
-    lines.append(f"_Updated {now} by the crewlane workflow._")
-    return "\n".join(lines) + "\n"
+        return f"✅ No merge conflicts with {base} or other live agent PRs."
+    table = [f"| {other} | {', '.join(f'`{name}`' for name in files)} |" for other, files in rows]
+    return "\n".join(["| with | files |", "|---|---|", *table])
 
 
 def run_ci() -> int:
-    root = repo_root()
-    cfg = load_config(root)
-    client = get_client()
-    fetch_all_heads(root)
-    entries = fetch_board(client, cfg, cwd=root)
+    ws = Workspace.open()
+    client = gh.GhCli()
+    board = fetch_board(ws, client)
+    fetch_all_heads(ws.root)
+    # A branch that is not on origin, as in a PR from a fork, cannot be compared.
+    board = [entry for entry in board if branch_exists(entry.head, ws.root, remote=True)]
 
-    conflicts: dict[int, list[tuple[str, list[str]]]] = {entry.number: [] for entry in entries}
-    failed: set[int] = set()
+    conflicts: dict[int, list[tuple[str, list[str]]]] = {entry.number: [] for entry in board}
+    for entry in board:
+        files = merge_tree_conflicts(f"origin/{ws.cfg.base}", f"origin/{entry.head}", ws.root)
+        if files:
+            conflicts[entry.number].append((f"`{ws.cfg.base}`", files))
+    for left, right in combinations(board, 2):
+        files = merge_tree_conflicts(f"origin/{left.head}", f"origin/{right.head}", ws.root)
+        if files:
+            conflicts[left.number].append((f"#{right.number} @{right.status.login}", files))
+            conflicts[right.number].append((f"#{left.number} @{left.status.login}", files))
 
-    for entry in entries:
-        files = merge_tree_conflicts(f"origin/{cfg.base}", f"origin/{entry.head}", cwd=root)
-        if files is None:
-            failed.add(entry.number)
-        elif files:
-            conflicts[entry.number].append((f"`{cfg.base}`", files))
-
-    for i, left in enumerate(entries):
-        for right in entries[i + 1 :]:
-            files = merge_tree_conflicts(f"origin/{left.head}", f"origin/{right.head}", cwd=root)
-            if files is None:
-                failed.add(left.number)
-                failed.add(right.number)
-            elif files:
-                conflicts[left.number].append((f"#{right.number} @{right.status.login}", files))
-                conflicts[right.number].append((f"#{left.number} @{left.status.login}", files))
-
-    for entry in entries:
-        if entry.number in failed:
-            continue
-        rows = conflicts[entry.number]
-        body = _comment_body(rows, cfg.base)
-        upsert_marked_comment(
-            client,
-            entry.number,
-            MARKER,
-            body,
-            create=bool(rows),
-        )
+    for number, rows in conflicts.items():
+        upsert_comment(client, number, MARKER, _comment(rows, ws.cfg.base), by="the crewlane workflow", create=bool(rows))
     return 0

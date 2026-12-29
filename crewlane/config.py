@@ -5,12 +5,19 @@ from __future__ import annotations
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any
+
+
+class ConfigError(RuntimeError):
+    pass
 
 
 def _is_placeholder(value: str) -> bool:
     text = value.strip()
     return not text or (text.startswith("<") and text.endswith(">"))
+
+
+def _pattern(raw: str) -> str:
+    return raw.replace("\\", "/").removeprefix("./")
 
 
 @dataclass
@@ -30,12 +37,9 @@ class Config:
     people: dict[str, str] = field(default_factory=dict)
     owners: dict[str, list[str]] = field(default_factory=dict)
 
-    def role_for_login(self, login: str | None) -> str | None:
-        if not login:
-            return None
-        needle = login.lower()
+    def role_for_login(self, login: str) -> str | None:
         for role, value in self.people.items():
-            if not _is_placeholder(value) and value.lower() == needle:
+            if not _is_placeholder(value) and value.lower() == login.lower():
                 return role
         return None
 
@@ -46,19 +50,17 @@ class Config:
 
 def load_config(root: Path) -> Config:
     path = root / ".crewlane.toml"
-    data: dict[str, Any] = {}
-    if path.is_file():
-        with path.open("rb") as fh:
-            data = tomllib.load(fh)
-
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except ValueError as exc:
+        raise ConfigError(f"cannot read {path}: {exc}") from exc
     cfg = Config(**{f.name: data[f.name] for f in fields(Config) if f.name in data})
     cfg.people = {role: str(login) for role, login in cfg.people.items()}
     cfg.owners = {
-        pattern: [roles] if isinstance(roles, str) else roles for pattern, roles in cfg.owners.items()
+        _pattern(pattern): [roles] if isinstance(roles, str) else roles for pattern, roles in cfg.owners.items()
     }
-    cfg.padding = int(cfg.padding)
-    cfg.stale_minutes = int(cfg.stale_minutes)
-    cfg.sync_interval = int(cfg.sync_interval)
-    cfg.board_ttl = int(cfg.board_ttl)
-    cfg.max_files = int(cfg.max_files)
+    cfg.contract = [_pattern(pattern) for pattern in cfg.contract]
+    cfg.ignore = [_pattern(pattern) for pattern in cfg.ignore]
+    for name in ("padding", "stale_minutes", "sync_interval", "board_ttl", "max_files"):
+        setattr(cfg, name, int(getattr(cfg, name)))
     return cfg

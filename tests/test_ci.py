@@ -1,7 +1,9 @@
 from pathlib import Path
 
+import pytest
+
 from crewlane.ci import MARKER, run_ci
-from crewlane.gitops import merge_tree_conflicts
+from crewlane.gitops import GitError, merge_tree_conflicts
 from conftest import git, live_pr
 
 
@@ -64,3 +66,16 @@ def test_no_comment_when_clean(repo: Path, fake_gh, monkeypatch):
     monkeypatch.chdir(repo)
     assert run_ci() == 0
     assert fake_gh.comments.get(3, []) == []
+
+
+def test_a_branch_that_is_not_on_origin_is_skipped(repo: Path, fake_gh, monkeypatch):
+    fake_gh.seed_pr(live_pr("README.md", [[1, 1]], head="agent/bob/on-a-fork"))
+    fake_gh.create_comment(12, f"{MARKER}\nan earlier result\n")
+    monkeypatch.chdir(repo)
+    assert run_ci() == 0
+    assert "an earlier result" in fake_gh.comments[12][0].body
+
+
+def test_a_comparison_git_cannot_make_is_an_error(repo: Path):
+    with pytest.raises(GitError, match="cannot compare"):
+        merge_tree_conflicts("origin/main", "origin/nope", cwd=repo)

@@ -54,4 +54,4 @@ To switch it off: start your agent with `CREWLANE_OFF=1`, for example `CREWLANE_
 
 
 
-The conflict check, and its two tests, need Git 2.38 or newer.
+The conflict check, and its tests, need Git 2.38 or newer.

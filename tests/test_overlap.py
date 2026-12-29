@@ -1,6 +1,8 @@
+from datetime import datetime, timezone
+
 from crewlane.board import BoardEntry
 from crewlane.config import Config
-from crewlane.overlap import findings_for_path
+from crewlane.overlap import Level, findings_for_path
 from crewlane.status import FileEntry, Status
 
 
@@ -21,19 +23,16 @@ def cfg(**kwargs) -> Config:
     return data
 
 
-def entry(number=12, login="bob", role="B", path="app/http.py", ranges=None, state="active", heartbeat="2026-12-18T13:04:00Z"):
+def entry(number=12, login="bob", role="B", path="app/http.py", ranges=None, state="active"):
     return BoardEntry(
         number=number,
-        title="[agent] work",
-        url=f"https://example.test/{number}",
         head=f"agent/{login}/work",
-        author=login,
         status=Status(
             login=login,
             role=role,
             goal="Web search with retries and disk cache",
             state=state,
-            heartbeat=heartbeat,
+            heartbeat=datetime(2026, 12, 18, 13, 4, tzinfo=timezone.utc),
             files=[FileEntry(path=path, status="touched", ranges=ranges or [[40, 88]])],
         ),
     )
@@ -48,7 +47,7 @@ def test_same_file_no_overlap_is_hint():
         own_role="B",
         own_ranges=[[80, 90]],
     )
-    assert any(f.kind == "file" and f.level == "HINT" for f in findings)
+    assert any(f.kind == "file" and f.level is Level.HINT for f in findings)
     assert not any(f.kind == "lines" for f in findings)
 
 
@@ -61,7 +60,7 @@ def test_overlap_is_warning():
         own_role="B",
         own_ranges=[[70, 95]],
     )
-    assert any(f.kind == "lines" and f.level == "WARNING" for f in findings)
+    assert any(f.kind == "lines" and f.level is Level.WARNING for f in findings)
 
 
 def test_padding_creates_overlap():
@@ -109,7 +108,7 @@ def test_contract_warning():
         own_role="A",
         own_ranges=[],
     )
-    assert any(f.kind == "contract" and f.level == "WARNING" for f in findings)
+    assert any(f.kind == "contract" and f.level is Level.WARNING for f in findings)
 
 
 def test_owner_most_specific_and_unknown_role():

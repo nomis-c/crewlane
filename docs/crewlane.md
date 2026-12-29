@@ -60,7 +60,7 @@ contract = ["app/schema.py", "AGENTS.md"]
 5. At the end of the task: `crewlane release --done`. This sets the status to `done` and marks the PR ready. Your team decides when to merge.
 6. If the agent session ends earlier, `crewlane` sets the status to `paused`. The PR stays on the board until it is merged or closed.
 
-Committing and pushing the actual work stays manual. `crewlane` pushes the branch only when it has no upstream yet, or when it has no commit ahead of `main` yet.
+Committing and pushing the actual work stays manual. `crewlane` pushes the branch only when it is not on GitHub yet, or when it has no commit ahead of `main` yet.
 
 ## What is on GitHub
 
@@ -77,7 +77,7 @@ A PR status block contains:
 
 Two kinds of comments, one per PR, then only updated:
 
-- **Findings:** posted on a `WARNING`. It names the file, the PR, and the goal, and asks you to check with the human.
+- **Findings:** posted on a `WARNING`. It names the file, the PR, and the goal, and asks you to check with the human. If your lines overlap with another PR, that PR gets one from you too.
 - **Conflicts:** posted by the GitHub Action when the branch conflicts with `main` or with another live branch.
 
 Normal heartbeats do not create new comments. The PR description is the live status.
@@ -127,7 +127,7 @@ crewlane check app/http.py
 ## Limits
 
 - Line ranges are approximations from the diff against `main`. Before an edit, `crewlane` adds the lines that edit would change, if the tool input shows them.
-- The last sync writes the status block. Two fast sessions on the same PR overwrite each other.
+- The last sync writes the status block. Two working copies on the same PR overwrite each other.
 - An agent that changes files only through the shell is recorded after the command. The hard stop sits on the edit and write tools.
 - Subagents in their own worktrees count as a separate working copy and should claim themselves. If that gets noisy: `CREWLANE_OFF=1`.
 - Without `gh auth login`, `crewlane` cannot write the board, the PR, or comments.

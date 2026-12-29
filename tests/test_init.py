@@ -24,3 +24,10 @@ def test_init_follows_the_base_of_an_existing_config(repo: Path, fake_gh, monkey
     monkeypatch.chdir(repo)
     assert main(["init"]) == 0
     assert 'branches: ["release"]' in (repo / ".github/workflows/crewlane.yml").read_text(encoding="utf-8")
+
+
+def test_init_before_the_first_commit(tmp_path: Path, fake_gh, monkeypatch):
+    git(tmp_path, "init")
+    monkeypatch.chdir(tmp_path)
+    assert main(["init"]) == 0
+    assert (tmp_path / ".crewlane.toml").is_file()

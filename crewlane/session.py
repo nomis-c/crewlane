@@ -1,113 +1,58 @@
-"""Publish one session's status. Commands and the background worker all use this."""
+"""What the commands and the background worker share: publish the status, collect the findings."""
 
 from __future__ import annotations
 
 import time
-from pathlib import Path
 
 from crewlane.agents import current_agent
-from crewlane.config import Config
-from crewlane.gh import GitHubClient, GitHubError, PullRequest
-from crewlane.gitops import merge_ranges, touched_files
+from crewlane.board import BoardEntry
+from crewlane.gh import GhCli
+from crewlane.gitops import merge_ranges
 from crewlane.overlap import Finding, findings_for_path
-from crewlane.state import Session
 from crewlane.status import FileEntry, Status, render_block, splice_body, utc_now
+from crewlane.workspace import Session, Workspace
 
 
-def heartbeat() -> str:
-    return utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def collect_files(cfg: Config, session: Session, root: Path) -> list[FileEntry]:
-    session.touched = touched_files(cfg.base, cfg.ignore, cwd=root)
-    touched = [FileEntry(path=path, ranges=ranges) for path, ranges in session.touched.items()]
-    planned = [FileEntry(path=path, status="planned") for path in session.planned if path not in session.touched]
-    return touched + planned
-
-
-def render_status(cfg: Config, ident: dict, session: Session, files: list[FileEntry]) -> str:
-    agent, session_id = current_agent()
-    status = Status(
-        login=ident["login"],
-        role=ident["role"],
+def _status(ws: Workspace, session: Session) -> Status:
+    tool, session_id = current_agent()
+    return Status(
+        login=ws.login,
+        role=ws.role,
         goal=session.goal,
         state=session.published,
-        heartbeat=heartbeat(),
-        base=cfg.base,
+        heartbeat=utc_now(),
+        base=ws.cfg.base,
         session=session_id,
-        tool=agent or "agent",
-        files=files,
+        tool=tool,
+        files=[FileEntry(path, ranges=ranges) for path, ranges in ws.touched.items()]
+        + [FileEntry(path, status="planned") for path in session.planned if path not in ws.touched],
     )
-    return render_block(status, max_files=cfg.max_files, stale_minutes=cfg.stale_minutes)
 
 
-def publish(client: GitHubClient, cfg: Config, ident: dict, session: Session, root: Path) -> None:
-    """Write the session's status block. This is the only place a PR body is updated."""
-    files = collect_files(cfg, session, root)
-    if not session.pr:
-        return
-    pr = client.pr_for_branch(session.branch)
-    body = pr.body if pr else ""
-    client.edit_pr_body(session.pr, splice_body(body, render_status(cfg, ident, session, files)))
-    session.last_sync = time.time()
+def publish(ws: Workspace, client: GhCli) -> None:
+    """Write the session into its PR description."""
+    with ws.publishing():
+        session = ws.session()
+        block = render_block(_status(ws, session), ws.cfg.max_files)
+        client.edit_pr_body(session.pr, splice_body(client.pr_body(session.pr), block))
+        with ws.edit_session() as stored:
+            stored.last_sync = time.time()
 
 
-def current_findings(
-    cfg: Config,
-    ident: dict,
-    session: Session,
-    board,
-    paths: list[str],
-    *,
-    include_pending: bool = False,
-) -> list[Finding]:
-    """Findings for the lines already changed, and with include_pending also for an edit the gate refused."""
-    found: list[Finding] = []
-    for path in paths:
-        own_ranges = session.touched.get(path, [])
-        if include_pending:
-            own_ranges = merge_ranges([*own_ranges, *session.pending_ranges.get(path, [])])
-        found.extend(
-            findings_for_path(
-                path,
-                cfg,
-                board,
-                own_pr=session.pr,
-                own_role=ident["role"],
-                own_ranges=own_ranges,
-            )
+def current_findings(ws: Workspace, board: list[BoardEntry], paths: list[str] | None = None) -> list[Finding]:
+    """Findings for these paths, or for all of the session's: planned, changed, or refused by the gate."""
+    session = ws.session()
+    if paths is None:
+        paths = list(dict.fromkeys([*session.planned, *ws.touched, *session.refused]))
+    return [
+        finding
+        for path in paths
+        for finding in findings_for_path(
+            path,
+            ws.cfg,
+            board,
+            own_pr=session.pr,
+            own_role=ws.role,
+            own_ranges=merge_ranges([*ws.touched.get(path, []), *session.refused.get(path, [])]),
         )
-    return found
-
-
-def tracked_paths(session: Session) -> list[str]:
-    return list(dict.fromkeys([*session.planned, *session.touched]))
-
-
-def create_agent_pr(
-    client: GitHubClient,
-    *,
-    base: str,
-    head: str,
-    goal: str,
-    body: str,
-    label: str,
-) -> PullRequest:
-    """Open a draft PR. If drafts are refused, reuse a PR for this branch or open a non-draft."""
-    title = f"[agent] {goal[:60]}"
-    try:
-        return client.create_pr(base=base, head=head, title=title, body=body, label=label, draft=True)
-    except GitHubError as exc:
-        if "draft" not in str(exc).lower():
-            raise
-    existing = client.pr_for_branch(head)
-    if existing is not None and existing.state not in {"MERGED", "CLOSED"}:
-        return existing
-    return client.create_pr(
-        base=base,
-        head=head,
-        title=f"[agent WIP] {goal[:60]}",
-        body=body,
-        label=label,
-        draft=False,
-    )
+    ]

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "crewlane"
+version = "0.1.0"
+description = "Show live coding agents on GitHub and warn before overlapping edits."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+crewlane = "crewlane.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["crewlane"]
+
+[tool.hatch.build]
+include = ["crewlane/**"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

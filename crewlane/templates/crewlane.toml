@@ -1,0 +1,18 @@
+label = "agent-live"
+base = "main"
+branch_prefix = "agent/"
+gate_level = "file"          # file | lines | off
+require_claim = true
+padding = 5                  # lines added on each side before comparing ranges
+stale_minutes = 20           # no heartbeat for this long: shown as inactive
+sync_interval = 60           # seconds between PR description updates
+board_ttl = 10               # seconds before hooks trigger a background board refresh
+max_files = 50
+# Files that git ignores are skipped automatically. List tracked files here that
+# never need a check. A pattern without a slash matches in every folder.
+ignore = ["*.lock", "package-lock.json", "pnpm-lock.yaml"]
+contract = []
+
+[people]
+
+[owners]

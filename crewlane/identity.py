@@ -19,7 +19,7 @@ def resolve_identity(client: GitHubClient, cfg: Config, cwd: Path | None = None)
         repo = f"{owner}/{name}"
         cached = {"login": login, "repo": repo, "label_ok": bool(cached.get("label_ok"))}
         save_me(cached, cwd=cwd)
-    role = cfg.role_for_login(str(login))
+    role = cfg.role_for_login(login)
     return {"login": login, "repo": repo, "role": role, "label_ok": bool(cached.get("label_ok"))}
 
 

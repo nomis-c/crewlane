@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from crewlane.board import BoardEntry, format_age
 from crewlane.config import Config
@@ -14,15 +14,11 @@ class Finding:
     path: str
     kind: str
     level: str
+    summary: str
     message: str
     pr_number: int | None = None
-    detail_lines: list[str] | None = None
-    summary: str = ""
-    other_login: str | None = None
-    other_role: str | None = None
-    goal: str | None = None
-    their_ranges: list[list[int]] | None = None
-    own_ranges: list[list[int]] | None = None
+    goal: str = ""
+    detail_lines: list[str] = field(default_factory=list)
 
     @property
     def key(self) -> str:
@@ -30,27 +26,15 @@ class Finding:
 
 
 def ranges_overlap(a: list[list[int]], b: list[list[int]], padding: int) -> bool:
-    if not a or not b:
-        return False
     widened_a = [[max(1, start - padding), end + padding] for start, end in a]
     widened_b = [[max(1, start - padding), end + padding] for start, end in b]
-    for a0, a1 in widened_a:
-        for b0, b1 in widened_b:
-            if a0 <= b1 and b0 <= a1:
-                return True
-    return False
+    return any(a0 <= b1 and b0 <= a1 for a0, a1 in widened_a for b0, b1 in widened_b)
 
 
-def owner_for_path(path: str, cfg: Config) -> tuple[list[str], str] | None:
-    best: tuple[int, str, list[str]] | None = None
-    for pattern, roles in cfg.owners.items():
-        if glob_match(path, pattern) or path == pattern:
-            score = len(pattern)
-            if best is None or score > best[0]:
-                best = (score, pattern, roles)
-    if best is None:
-        return None
-    return best[2], best[1]
+def owner_for_path(path: str, cfg: Config) -> list[str]:
+    """Roles of the longest pattern that matches."""
+    matching = [pattern for pattern in cfg.owners if glob_match(path, pattern) or path == pattern]
+    return cfg.owners[max(matching, key=len)] if matching else []
 
 
 def findings_for_path(
@@ -60,7 +44,7 @@ def findings_for_path(
     *,
     own_pr: int | None,
     own_role: str | None,
-    own_ranges: list[list[int]] | None,
+    own_ranges: list[list[int]],
 ) -> list[Finding]:
     path = path.replace("\\", "/")
     if path_ignored(path, cfg.ignore):
@@ -82,43 +66,36 @@ def findings_for_path(
         )
 
     if own_role:
-        owned = owner_for_path(path, cfg)
-        if owned:
-            roles, _pattern = owned
-            if own_role not in roles:
-                other = roles[0]
-                login = cfg.login_for_role(other)
-                who = f"{other} (@{login})" if login else other
-                findings.append(
-                    Finding(
-                        path=path,
-                        kind="owner",
-                        level="WARNING",
-                        summary=f"owned by {who}",
-                        other_login=login,
-                        other_role=other,
-                        message=(
-                            f"{path} belongs to {who}; you are {own_role}. "
-                            "Change another person's module only when your human asked for exactly this."
-                        ),
-                    )
+        roles = owner_for_path(path, cfg)
+        if roles and own_role not in roles:
+            other = roles[0]
+            login = cfg.login_for_role(other)
+            who = f"{other} (@{login})" if login else other
+            findings.append(
+                Finding(
+                    path=path,
+                    kind="owner",
+                    level="WARNING",
+                    summary=f"owned by {who}",
+                    message=(
+                        f"{path} belongs to {who}; you are {own_role}. "
+                        "Change another person's module only when your human asked for exactly this."
+                    ),
                 )
+            )
 
-    own_ranges = own_ranges or []
     for entry in board:
-        if own_pr and entry.number == own_pr:
+        if entry.number == own_pr:
             continue
         match = next((item for item in entry.status.files if item.path == path), None)
         if match is None:
             continue
         state = entry.computed_state(cfg.stale_minutes)
         age = format_age(entry.age_seconds())
-        their_ranges = match.ranges or []
-        overlap = ranges_overlap(their_ranges, own_ranges, cfg.padding)
-        role = f" ({entry.status.role})" if entry.status.role else ""
-        if overlap:
-            their = ", ".join(f"{a}-{b}" for a, b in their_ranges) or "unknown"
-            yours = ", ".join(f"{a}-{b}" for a, b in own_ranges) or "unknown"
+        if ranges_overlap(match.ranges, own_ranges, cfg.padding):
+            role = f" ({entry.status.role})" if entry.status.role else ""
+            their = ", ".join(f"{a}-{b}" for a, b in match.ranges)
+            yours = ", ".join(f"{a}-{b}" for a, b in own_ranges)
             findings.append(
                 Finding(
                     path=path,
@@ -126,11 +103,7 @@ def findings_for_path(
                     level="WARNING",
                     pr_number=entry.number,
                     summary=f"lines overlap with PR #{entry.number}",
-                    other_login=entry.status.login,
-                    other_role=entry.status.role,
                     goal=entry.status.goal,
-                    their_ranges=their_ranges,
-                    own_ranges=list(own_ranges),
                     message=f"lines: PR #{entry.number} by @{entry.status.login}{role}, {state}, {age}",
                     detail_lines=[
                         f"their lines: {their} | your lines: {yours}",
@@ -146,11 +119,7 @@ def findings_for_path(
                     level="HINT",
                     pr_number=entry.number,
                     summary=f"also in PR #{entry.number}",
-                    other_login=entry.status.login,
-                    other_role=entry.status.role,
                     goal=entry.status.goal,
-                    their_ranges=their_ranges,
-                    own_ranges=list(own_ranges),
                     message=(
                         f"also in PR #{entry.number} (@{entry.status.login}, {state}): "
                         f'their goal "{entry.status.goal}"'
@@ -175,7 +144,7 @@ def format_findings(path: str, findings: list[Finding]) -> list[str]:
         return lines
     for finding in findings:
         lines.append(f"  {finding.level} {finding.message}")
-        for detail in finding.detail_lines or []:
+        for detail in finding.detail_lines:
             lines.append(f"    {detail}")
         if finding.kind == "owner":
             lines.append(

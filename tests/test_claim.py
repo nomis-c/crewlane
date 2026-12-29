@@ -1,14 +1,13 @@
-import subprocess
 from pathlib import Path
 
+import pytest
+
 from crewlane.cli import main
-from crewlane.gitops import current_branch, staged_files
+from crewlane.gh import GitHubError
+from crewlane.gitops import current_branch
 from crewlane.state import load_state
 from crewlane.status import parse_block
-
-
-def git(cwd: Path, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True, check=True).stdout
+from conftest import git
 
 
 def run_cli(repo: Path, monkeypatch, *args: str) -> int:
@@ -27,7 +26,7 @@ def test_claim_on_main_creates_branch_and_empty_commit(repo: Path, fake_gh, monk
     assert log.startswith("crewlane: start")
     files = git(repo, "show", "--pretty=", "--name-only", "HEAD").strip()
     assert files == ""
-    assert "staged.txt" in staged_files(repo)
+    assert "staged.txt" in git(repo, "diff", "--cached", "--name-only")
     remote_branches = git(repo, "ls-remote", "--heads", "origin")
     assert branch in remote_branches
     assert fake_gh.labels == {"agent-live"}
@@ -73,6 +72,19 @@ def test_merged_pr_asks_to_restart(repo: Path, fake_gh, monkeypatch, capsys):
     assert f"PR #{pr.number} of this branch is already merged/closed" in err
 
 
+def test_claiming_a_merged_goal_again_opens_a_new_pr(repo: Path, fake_gh, monkeypatch):
+    assert run_cli(repo, monkeypatch, "claim", "Web search") == 0
+    branch = current_branch(repo)
+    fake_gh.pr_for_branch(branch).state = "MERGED"
+    git(repo, "checkout", "main")
+    git(repo, "push", "origin", "--delete", branch)
+    git(repo, "branch", "-D", branch)
+
+    assert run_cli(repo, monkeypatch, "claim", "Web search") == 0
+    assert current_branch(repo) == branch
+    assert fake_gh.pr_for_branch(branch).state == "OPEN"
+
+
 def test_release_pause_stays_paused(repo: Path, fake_gh, monkeypatch):
     assert run_cli(repo, monkeypatch, "claim", "pause me") == 0
     assert run_cli(repo, monkeypatch, "release", "--pause") == 0
@@ -90,8 +102,6 @@ def test_release_pause_stays_paused(repo: Path, fake_gh, monkeypatch):
 
 
 def test_unrelated_create_error_is_not_retried(repo: Path, fake_gh, monkeypatch, capsys):
-    from crewlane.gh import GitHubError
-
     calls = {"n": 0}
 
     def create_pr(**kwargs):
@@ -115,7 +125,6 @@ def test_branch_switch_starts_fresh(repo: Path, fake_gh, monkeypatch):
 
 
 def test_help_works():
-    try:
+    with pytest.raises(SystemExit) as exc:
         main(["--help"])
-    except SystemExit as exc:
-        assert exc.code == 0
+    assert exc.value.code == 0

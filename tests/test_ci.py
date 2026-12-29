@@ -1,35 +1,8 @@
-import subprocess
 from pathlib import Path
 
 from crewlane.ci import MARKER, run_ci
-from crewlane.gh import PullRequest
 from crewlane.gitops import merge_tree_conflicts
-from crewlane.status import FileEntry, Status, render_block
-
-
-def git(cwd: Path, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True, check=True).stdout
-
-
-def _live_pr(number: int, login: str, head: str) -> PullRequest:
-    return PullRequest(
-        number=number,
-        title=f"[agent] {login}",
-        url=f"https://github.com/acme/demo/pull/{number}",
-        is_draft=True,
-        head=head,
-        base="main",
-        body=render_block(
-            Status(
-                login=login,
-                goal=f"{login} work",
-                heartbeat="2026-12-18T13:04:00Z",
-                files=[FileEntry(path="README.md", status="touched", ranges=[[1, 1]])],
-            )
-        ),
-        author=login,
-        labels=["agent-live"],
-    )
+from conftest import git, live_pr
 
 
 def test_merge_tree_reports_conflict(repo: Path):
@@ -66,8 +39,8 @@ def test_conflict_comment_created_once_and_updated_only_on_change(repo: Path, fa
     git(repo, "commit", "-m", "bob")
     git(repo, "push", "-u", "origin", "agent/bob/two")
 
-    fake_gh.seed_pr(_live_pr(1, "alice", "agent/alice/one"))
-    fake_gh.seed_pr(_live_pr(2, "bob", "agent/bob/two"))
+    fake_gh.seed_pr(live_pr("README.md", [[1, 1]], number=1, login="alice", head="agent/alice/one"))
+    fake_gh.seed_pr(live_pr("README.md", [[1, 1]], number=2, login="bob", head="agent/bob/two"))
     monkeypatch.chdir(repo)
 
     assert run_ci() == 0
@@ -87,7 +60,7 @@ def test_no_comment_when_clean(repo: Path, fake_gh, monkeypatch):
     git(repo, "commit", "-m", "alice")
     git(repo, "push", "-u", "origin", "agent/alice/clean")
 
-    fake_gh.seed_pr(_live_pr(3, "alice", "agent/alice/clean"))
+    fake_gh.seed_pr(live_pr("README.md", [[1, 1]], number=3, login="alice", head="agent/alice/clean"))
     monkeypatch.chdir(repo)
     assert run_ci() == 0
     assert fake_gh.comments.get(3, []) == []

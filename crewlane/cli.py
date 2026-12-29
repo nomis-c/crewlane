@@ -9,7 +9,9 @@ import sys
 import time
 from pathlib import Path
 
+from crewlane.bg import run_bg
 from crewlane.board import fetch_board, format_board_lines, refresh_if_stale
+from crewlane.ci import run_ci
 from crewlane.config import load_config
 from crewlane.findings import publish_findings
 from crewlane.gh import GitHubError, get_client
@@ -26,12 +28,14 @@ from crewlane.gitops import (
     repo_root,
     switch_new_branch,
 )
+from crewlane.hooks import run_hook
 from crewlane.identity import mark_label_ok, resolve_identity
+from crewlane.initcmd import run_init
 from crewlane.overlap import Finding, format_findings, worst_level
 from crewlane.session import (
+    collect_files,
     create_agent_pr,
     current_findings,
-    collect_files,
     publish,
     render_status,
     tracked_paths,
@@ -41,9 +45,7 @@ from crewlane.status import FileEntry
 
 
 class CliError(RuntimeError):
-    def __init__(self, message: str, code: int = 1):
-        super().__init__(message)
-        self.code = code
+    pass
 
 
 def _root() -> Path:
@@ -58,11 +60,8 @@ def _root() -> Path:
 def _context():
     root = _root()
     cfg = load_config(root)
-    try:
-        client = get_client()
-        ident = resolve_identity(client, cfg, cwd=root)
-    except GitHubError as exc:
-        raise CliError(str(exc) if str(exc) else "gh is missing or not logged in") from exc
+    client = get_client()
+    ident = resolve_identity(client, cfg, cwd=root)
     return root, cfg, client, ident
 
 
@@ -77,14 +76,12 @@ def unique_branch(prefix: str, login: str, slug: str, root: Path) -> str:
     n = 2
     while branch_exists(name, cwd=root) or branch_exists(name, cwd=root, remote=True):
         suffix = f"-{n}"
-        name = base[: max(1, 80 - len(suffix))] + suffix
+        name = base[: 80 - len(suffix)] + suffix
         n += 1
     return name
 
 
-def exit_for_findings(findings: list[Finding], live: bool) -> int:
-    if not live:
-        return 30
+def exit_for_findings(findings: list[Finding]) -> int:
     level = worst_level(findings)
     if level == "WARNING":
         return 20
@@ -102,7 +99,6 @@ def _report_findings(session, findings: list[Finding]) -> None:
 
 def cmd_claim(args: argparse.Namespace) -> int:
     root, cfg, client, ident = _context()
-    board = fetch_board(client, cfg, cwd=root)
     try:
         fetch_base(cfg.base, cwd=root)
     except GitError:
@@ -128,22 +124,18 @@ def cmd_claim(args: argparse.Namespace) -> int:
 
     if commits_ahead(f"origin/{cfg.base}", cwd=root) == 0:
         empty_start_commit(branch, args.goal, cwd=root)
-        push_branch(branch, cwd=root, set_upstream=True)
+        push_branch(branch, cwd=root)
     elif not has_upstream(root):
-        push_branch(branch, cwd=root, set_upstream=True)
+        push_branch(branch, cwd=root)
 
-    if not ident.get("label_ok"):
+    if not ident["label_ok"]:
         client.ensure_label(cfg.label)
         mark_label_ok(root)
 
-    planned = [p.replace("\\", "/") for p in (args.files or [])]
-    if existing is None:
-        existing = client.pr_for_branch(branch)
-
     session.branch = branch
     session.goal = args.goal
-    session.planned = planned or list(session.planned)
-    session.set_published("active")
+    session.planned = [p.replace("\\", "/") for p in args.files] or session.planned
+    session.published = "active"
     if existing is None:
         block = render_status(
             cfg,
@@ -163,7 +155,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
         client.add_label(existing.number, cfg.label)
 
     session.pr = existing.number
-    publish(client, cfg, ident, session, root, published="active", goal=args.goal)
+    publish(client, cfg, ident, session, root)
     save_state(session, root)
 
     board = fetch_board(client, cfg, cwd=root)
@@ -171,24 +163,24 @@ def cmd_claim(args: argparse.Namespace) -> int:
     others = [e for e in board if e.number != existing.number]
     if others:
         print("other live agents:")
-        for line in format_board_lines(others, cfg, own_pr=existing.number):
+        for line in format_board_lines(others, cfg):
             print(line)
     else:
         print("other live agents: none")
 
     findings = current_findings(cfg, ident, session, board, tracked_paths(session))
     _report_findings(session, findings)
-    if findings and session.pr:
+    if findings:
         keys, _ = publish_findings(
             client,
-            own_pr=int(session.pr),
+            own_pr=existing.number,
             own_login=ident["login"],
             findings=findings,
             commented_keys=session.commented_keys,
         )
         session.commented_keys = keys
         save_state(session, root)
-    return exit_for_findings(findings, live=True)
+    return exit_for_findings(findings)
 
 
 def cmd_board(args: argparse.Namespace) -> int:
@@ -215,8 +207,7 @@ def cmd_board(args: argparse.Namespace) -> int:
             print("no live agents")
         for line in format_board_lines(entries, cfg, own_pr=session.pr):
             print(line)
-        owner, name = ident["repo"].split("/", 1)
-        print(f"https://github.com/{owner}/{name}/pulls?q=is%3Apr+is%3Aopen+label%3A{cfg.label}")
+        print(f"https://github.com/{ident['repo']}/pulls?q=is%3Apr+is%3Aopen+label%3A{cfg.label}")
     return 0
 
 
@@ -227,9 +218,9 @@ def cmd_sync(args: argparse.Namespace) -> int:
         if not args.quiet:
             print("not live")
         return 0
-    if args.if_due and session.last_sync and (time.time() - float(session.last_sync) < cfg.sync_interval):
+    if args.if_due and time.time() - session.last_sync < cfg.sync_interval:
         return 0
-    if time.time() - float(session.last_fetch or 0) > 600:
+    if time.time() - session.last_fetch > 600:
         try:
             fetch_base(cfg.base, cwd=root)
             session.last_fetch = time.time()
@@ -249,13 +240,13 @@ def cmd_release(args: argparse.Namespace) -> int:
         if not args.quiet:
             print("not live")
         return 0
-    published = "done" if args.done else "paused"
-    publish(client, cfg, ident, session, root, published=published)
+    session.published = "done" if args.done else "paused"
+    publish(client, cfg, ident, session, root)
     if args.done:
-        client.mark_ready(int(session.pr))
+        client.mark_ready(session.pr)
     save_state(session, root)
     if not args.quiet:
-        print(f"PR #{session.pr} is {published}")
+        print(f"PR #{session.pr} is {session.published}")
     return 0
 
 
@@ -297,7 +288,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     if all_findings and session.pr:
         keys, action = publish_findings(
             client,
-            own_pr=int(session.pr),
+            own_pr=session.pr,
             own_login=ident["login"],
             findings=all_findings,
             commented_keys=session.commented_keys,
@@ -306,45 +297,34 @@ def cmd_check(args: argparse.Namespace) -> int:
         save_state(session, root)
         if action == "created" and not args.json:
             print(f"posted findings comment on PR #{session.pr}")
-    return exit_for_findings(all_findings, live=True)
+    return exit_for_findings(all_findings)
 
 
 def cmd_ack(args: argparse.Namespace) -> int:
     root, cfg, client, ident = _context()
     session = load_state(root, branch=current_branch(root))
     board = refresh_if_stale(client, cfg, max_age=10, cwd=root)
-    acks = list(session.acks)
-    for path in args.paths:
-        for finding in current_findings(cfg, ident, session, board, [path], include_pending=True):
-            if finding.key not in acks:
-                acks.append(finding.key)
-    session.acks = acks
+    for finding in current_findings(cfg, ident, session, board, args.paths, include_pending=True):
+        if finding.key not in session.acks:
+            session.acks.append(finding.key)
     save_state(session, root)
     print("acknowledged: " + ", ".join(args.paths))
     return 0
 
 
 def cmd_hook(args: argparse.Namespace) -> int:
-    from crewlane.hooks import run_hook
-
     return run_hook(args.event)
 
 
 def cmd_bg(args: argparse.Namespace) -> int:
-    from crewlane.bg import run_bg
-
     return run_bg()
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    from crewlane.initcmd import run_init
-
     return run_init(force=args.force)
 
 
 def cmd_ci(args: argparse.Namespace) -> int:
-    from crewlane.ci import run_ci
-
     if args.ci_command != "conflicts":
         raise CliError("usage: crewlane ci conflicts")
     return run_ci()
@@ -404,15 +384,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        return int(args.func(args) or 0)
-    except CliError as exc:
-        print(str(exc), file=sys.stderr)
-        return exc.code
-    except GitHubError as exc:
-        print(str(exc) or "gh is missing or not logged in", file=sys.stderr)
-        return 1
-    except GitError as exc:
-        print(str(exc), file=sys.stderr)
+        return args.func(args)
+    except (CliError, GitError, GitHubError) as exc:
+        print(exc, file=sys.stderr)
         return 1
     except BrokenPipeError:
         return 0

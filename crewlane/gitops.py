@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 import subprocess
 import tempfile
@@ -17,14 +16,12 @@ def run_git(
     args: list[str],
     cwd: Path | str | None = None,
     check: bool = True,
-    input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
         ["git", *args],
         cwd=str(cwd) if cwd else None,
         text=True,
         capture_output=True,
-        input=input_text,
     )
     if check and proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "git failed").strip()
@@ -37,22 +34,20 @@ def repo_root(cwd: Path | str | None = None) -> Path:
     return Path(proc.stdout.strip())
 
 
-def git_dir(cwd: Path | str | None = None) -> Path:
-    proc = run_git(["rev-parse", "--git-dir"], cwd=cwd)
-    path = Path(proc.stdout.strip())
+def _rev_parse_dir(flag: str, cwd: Path | str | None) -> Path:
+    path = Path(rev_parse(flag, cwd=cwd))
     if not path.is_absolute():
         base = Path(cwd) if cwd else Path.cwd()
         path = (base / path).resolve()
     return path
+
+
+def git_dir(cwd: Path | str | None = None) -> Path:
+    return _rev_parse_dir("--git-dir", cwd)
 
 
 def git_common_dir(cwd: Path | str | None = None) -> Path:
-    proc = run_git(["rev-parse", "--git-common-dir"], cwd=cwd)
-    path = Path(proc.stdout.strip())
-    if not path.is_absolute():
-        base = Path(cwd) if cwd else Path.cwd()
-        path = (base / path).resolve()
-    return path
+    return _rev_parse_dir("--git-common-dir", cwd)
 
 
 def current_branch(cwd: Path | str | None = None) -> str:
@@ -77,7 +72,7 @@ def merge_base(base_ref: str, cwd: Path | str | None = None) -> str:
 
 def commits_ahead(base_ref: str, cwd: Path | str | None = None) -> int:
     proc = run_git(["rev-list", "--count", f"{base_ref}..HEAD"], cwd=cwd)
-    return int(proc.stdout.strip() or "0")
+    return int(proc.stdout)
 
 
 def has_upstream(cwd: Path | str | None = None) -> bool:
@@ -103,13 +98,8 @@ def switch_new_branch(name: str, cwd: Path | str | None = None) -> None:
     run_git(["switch", "-c", name], cwd=cwd)
 
 
-def push_branch(branch: str, cwd: Path | str | None = None, set_upstream: bool = True) -> None:
-    args = ["push"]
-    if set_upstream:
-        args += ["-u", "origin", branch]
-    else:
-        args += ["origin", branch]
-    run_git(args, cwd=cwd)
+def push_branch(branch: str, cwd: Path | str | None = None) -> None:
+    run_git(["push", "-u", "origin", branch], cwd=cwd)
 
 
 def empty_start_commit(branch: str, goal: str, cwd: Path | str | None = None) -> str:
@@ -148,9 +138,7 @@ def glob_match(path: str, pattern: str) -> bool:
     if re.match("".join(regex), path):
         return True
     # A trailing /** also matches the directory itself.
-    if pattern.endswith("/**") and path == pattern[:-3]:
-        return True
-    return False
+    return pattern.endswith("/**") and path == pattern[:-3]
 
 
 def path_ignored(path: str, patterns: list[str]) -> bool:
@@ -178,8 +166,8 @@ def default_branch(cwd: Path | str | None = None) -> str:
 def merge_ranges(ranges: list[list[int]]) -> list[list[int]]:
     if not ranges:
         return []
-    ordered = sorted(([int(a), int(b)] for a, b in ranges), key=lambda r: (r[0], r[1]))
-    merged = [ordered[0][:]]
+    ordered = sorted([a, b] for a, b in ranges)
+    merged = [ordered[0]]
     for start, end in ordered[1:]:
         last = merged[-1]
         if start <= last[1] + 2:  # touch or lie within 1 line
@@ -222,7 +210,7 @@ def parse_diff_ranges(diff_text: str) -> dict[str, list[list[int]]]:
         else:
             rng = [start, start + count - 1]
         files[current].append(rng)
-    return {path: merge_ranges(ranges) if ranges != [[1, 999999]] else ranges for path, ranges in files.items()}
+    return {path: merge_ranges(ranges) for path, ranges in files.items()}
 
 
 def _merge_base_with(base: str, root: Path) -> str:
@@ -233,8 +221,7 @@ def _merge_base_with(base: str, root: Path) -> str:
 
 
 def untracked_files(cwd: Path | str | None = None) -> list[str]:
-    proc = run_git(["ls-files", "--others", "--exclude-standard"], cwd=cwd)
-    return [line.strip().replace("\\", "/") for line in proc.stdout.splitlines() if line.strip()]
+    return run_git(["ls-files", "--others", "--exclude-standard"], cwd=cwd).stdout.splitlines()
 
 
 def touched_files(
@@ -264,18 +251,8 @@ def merge_tree_conflicts(ref_a: str, ref_b: str, cwd: Path | str | None = None) 
     if proc.returncode == 0:
         return []
     if proc.returncode == 1:
-        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-        return lines[1:] if lines else []
+        return proc.stdout.splitlines()[1:]  # the first line is the tree id
     return None
-
-
-def staged_files(cwd: Path | str | None = None) -> list[str]:
-    proc = run_git(["diff", "--cached", "--name-only"], cwd=cwd)
-    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-
-
-def is_windows() -> bool:
-    return os.name == "nt"
 
 
 def ranges_after_edit(base: str, path: str, text: str, cwd: Path | str | None = None) -> list[list[int]]:

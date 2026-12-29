@@ -16,7 +16,7 @@ BOARD_QUERY = """
 query($owner: String!, $name: String!, $label: String!) {
   repository(owner: $owner, name: $name) {
     pullRequests(states: OPEN, labels: [$label], first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
-      nodes { number title url isDraft headRefName baseRefName updatedAt authorAssociation author { login } body }
+      nodes { number title url isDraft headRefName baseRefName authorAssociation author { login } body }
     }
   }
 }
@@ -36,7 +36,6 @@ class PullRequest:
     author_association: str = "COLLABORATOR"
     state: str = "OPEN"
     labels: list[str] = field(default_factory=list)
-    updated_at: str = ""
 
 
 @dataclass
@@ -83,20 +82,19 @@ def get_client() -> GitHubClient:
     return GhCli()
 
 
-def _run_gh(args: list[str], input_text: str | None = None) -> str:
+def _run_gh(args: list[str]) -> str:
     try:
         proc = subprocess.run(
             ["gh", *args],
             text=True,
             capture_output=True,
-            input=input_text,
         )
     except FileNotFoundError as exc:
         raise GitHubError("gh is missing or not logged in") from exc
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "gh failed").strip()
         low = err.lower()
-        if "auth" in low or "login" in low or "gh auth" in low:
+        if "auth" in low or "login" in low:
             raise GitHubError("gh is missing or not logged in")
         raise GitHubError(err.splitlines()[0] if err else "gh failed")
     return proc.stdout
@@ -107,10 +105,8 @@ class GhCli:
         return _run_gh(["api", "user", "-q", ".login"]).strip()
 
     def repo(self) -> tuple[str, str]:
-        raw = _run_gh(["repo", "view", "--json", "owner,name"])
-        data = json.loads(raw)
-        owner = data["owner"]["login"] if isinstance(data["owner"], dict) else data["owner"]
-        return str(owner), str(data["name"])
+        data = json.loads(_run_gh(["repo", "view", "--json", "owner,name"]))
+        return data["owner"]["login"], data["name"]
 
     def list_live_prs(self, label: str) -> list[PullRequest]:
         owner, name = self.repo()
@@ -128,54 +124,41 @@ class GhCli:
                 f"label={label}",
             ]
         )
-        payload = json.loads(raw)
-        nodes = (
-            payload.get("data", {})
-            .get("repository", {})
-            .get("pullRequests", {})
-            .get("nodes", [])
-        )
-        prs = []
-        for node in nodes:
-            author = ((node.get("author") or {}).get("login")) or ""
-            prs.append(
-                PullRequest(
-                    number=int(node["number"]),
-                    title=node.get("title") or "",
-                    url=node.get("url") or "",
-                    is_draft=bool(node.get("isDraft")),
-                    head=node.get("headRefName") or "",
-                    base=node.get("baseRefName") or "",
-                    body=node.get("body") or "",
-                    author=author,
-                    author_association=node.get("authorAssociation") or "",
-                    updated_at=node.get("updatedAt") or "",
-                    labels=[label],
-                )
+        return [
+            PullRequest(
+                number=node["number"],
+                title=node["title"],
+                url=node["url"],
+                is_draft=node["isDraft"],
+                head=node["headRefName"],
+                base=node["baseRefName"],
+                body=node["body"],
+                author=node["author"]["login"] if node["author"] else "",  # null for deleted accounts
+                author_association=node["authorAssociation"],
+                labels=[label],
             )
-        return prs
+            for node in json.loads(raw)["data"]["repository"]["pullRequests"]["nodes"]
+        ]
 
     def pr_for_branch(self, branch: str) -> PullRequest | None:
         raw = _run_gh(
             ["pr", "list", "--head", branch, "--state", "all", "--json", "number,title,url,isDraft,headRefName,baseRefName,body,state,author,labels"],
         )
-        items = json.loads(raw or "[]")
+        items = json.loads(raw)
         if not items:
             return None
         item = items[0]
-        labels = [lab.get("name", "") for lab in item.get("labels") or []]
-        author = ((item.get("author") or {}).get("login")) or ""
         return PullRequest(
-            number=int(item["number"]),
-            title=item.get("title") or "",
-            url=item.get("url") or "",
-            is_draft=bool(item.get("isDraft")),
-            head=item.get("headRefName") or branch,
-            base=item.get("baseRefName") or "",
-            body=item.get("body") or "",
-            author=author,
-            state=str(item.get("state") or "OPEN").upper(),
-            labels=labels,
+            number=item["number"],
+            title=item["title"],
+            url=item["url"],
+            is_draft=item["isDraft"],
+            head=item["headRefName"],
+            base=item["baseRefName"],
+            body=item["body"],
+            author=item["author"]["login"],
+            state=item["state"],
+            labels=[label["name"] for label in item["labels"] or []],
         )
 
     def create_pr(
@@ -268,8 +251,7 @@ class GhCli:
     def list_comments(self, number: int) -> list[Comment]:
         owner, name = self.repo()
         raw = _run_gh(["api", f"repos/{owner}/{name}/issues/{number}/comments", "--paginate"])
-        items = json.loads(raw or "[]")
-        return [Comment(id=int(item["id"]), body=item.get("body") or "") for item in items]
+        return [Comment(id=item["id"], body=item["body"]) for item in json.loads(raw)]
 
     def create_comment(self, number: int, body: str) -> Comment:
         owner, name = self.repo()
@@ -277,7 +259,7 @@ class GhCli:
             ["api", f"repos/{owner}/{name}/issues/{number}/comments", "-f", f"body={body}"]
         )
         item = json.loads(raw)
-        return Comment(id=int(item["id"]), body=item.get("body") or body)
+        return Comment(id=item["id"], body=item["body"])
 
     def update_comment(self, comment_id: int, body: str) -> None:
         owner, name = self.repo()

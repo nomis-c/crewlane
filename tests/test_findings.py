@@ -1,37 +1,16 @@
-import subprocess
-
 from crewlane.cli import main
 from crewlane.findings import MARKER, NOTICE_MARKER
-from crewlane.gh import PullRequest
 from crewlane.gitops import current_branch
 from crewlane.state import load_board_cache, save_board_cache
-from crewlane.status import FileEntry, Status, render_block
+from conftest import git, live_pr
 
 
 def test_warning_posts_one_findings_comment(repo, fake_gh, monkeypatch, capsys):
     (repo / ".crewlane.toml").write_text('contract = ["app/schema.py"]\n', encoding="utf-8")
     monkeypatch.chdir(repo)
-    assert main(["claim", "edit schema", "--files", "app/schema.py"]) in {0, 20}
+    assert main(["claim", "edit schema", "--files", "app/schema.py"]) == 20
     capsys.readouterr()
-    other = PullRequest(
-        number=12,
-        title="[agent] other",
-        url="https://github.com/acme/demo/pull/12",
-        is_draft=True,
-        head="agent/bob/work",
-        base="main",
-        body=render_block(
-            Status(
-                login="bob",
-                goal="same file",
-                heartbeat="2026-12-18T13:04:00Z",
-                files=[FileEntry(path="app/schema.py", status="touched", ranges=[[1, 1]])],
-            )
-        ),
-        author="bob",
-        labels=["agent-live"],
-    )
-    fake_gh.seed_pr(other)
+    fake_gh.seed_pr(live_pr("app/schema.py", [[1, 1]]))
     code = main(["check", "app/schema.py"])
     assert code == 20
     own = fake_gh.pr_for_branch(current_branch(repo))
@@ -47,30 +26,13 @@ def test_warning_posts_one_findings_comment(repo, fake_gh, monkeypatch, capsys):
 
 def test_line_warning_notifies_without_replacing_their_findings(repo, fake_gh, monkeypatch, capsys):
     monkeypatch.chdir(repo)
-    assert main(["claim", "edit readme", "--files", "README.md"]) in {0, 20}
+    assert main(["claim", "edit readme", "--files", "README.md"]) == 0
     capsys.readouterr()
     readme = repo / "README.md"
     readme.write_text("changed by alice\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-m", "touch readme"], cwd=repo, check=True)
-    other = PullRequest(
-        number=12,
-        title="[agent] other",
-        url="https://github.com/acme/demo/pull/12",
-        is_draft=True,
-        head="agent/bob/work",
-        base="main",
-        body=render_block(
-            Status(
-                login="bob",
-                goal="same lines",
-                heartbeat="2026-12-18T13:04:00Z",
-                files=[FileEntry(path="README.md", status="touched", ranges=[[1, 1]])],
-            )
-        ),
-        author="bob",
-        labels=["agent-live"],
-    )
+    git(repo, "add", "README.md")
+    git(repo, "commit", "-m", "touch readme")
+    other = live_pr("README.md", [[1, 1]])
     fake_gh.seed_pr(other)
     fake_gh.create_comment(other.number, f"{MARKER}\n### crewlane findings\n\nkept\n")
     cache = load_board_cache(repo)

@@ -26,7 +26,6 @@ def claude_event(repo: Path, tool: str, **tool_input) -> dict:
 @pytest.fixture
 def gate(repo: Path, fake_gh, monkeypatch, capsys):
     monkeypatch.chdir(repo)
-    monkeypatch.setattr("crewlane.hooks.spawn_detached", lambda *a, **k: None)
 
     def run(event: dict):
         capsys.readouterr()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import re
 from dataclasses import dataclass, field
@@ -25,21 +26,13 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(microsecond=0)
 
 
-def format_heartbeat(value: str | datetime | None) -> str:
-    if isinstance(value, datetime):
-        dt = value.astimezone(timezone.utc)
-    elif value:
-        dt = parse_heartbeat(value)
-    else:
-        dt = utc_now()
+def format_heartbeat(value: str) -> str:
+    dt = parse_heartbeat(value) if value else utc_now()
     return dt.strftime("%Y-%m-%d %H:%M UTC")
 
 
 def parse_heartbeat(value: str) -> datetime:
-    text = value.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    dt = datetime.fromisoformat(text)
+    dt = datetime.fromisoformat(value.strip())
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
@@ -52,12 +45,7 @@ def clean_goal(goal: str) -> str:
 
 
 def visible_goal(goal: str) -> str:
-    return (
-        clean_goal(goal)
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-    )
+    return html.escape(clean_goal(goal), quote=False)
 
 
 def clean_path(path: str) -> str | None:
@@ -84,6 +72,15 @@ class FileEntry:
             data["count"] = self.count
         return data
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> FileEntry:
+        return cls(
+            path=str(data["path"]),
+            status=str(data.get("status", "touched")),
+            ranges=data.get("ranges") or [],
+            count=data.get("count"),
+        )
+
 
 @dataclass
 class Status:
@@ -96,15 +93,13 @@ class Status:
     base: str = "main"
     session: str = ""
     files: list[FileEntry] = field(default_factory=list)
-    schema: int = 1
 
-    def computed_state(self, stale_minutes: int, now: datetime | None = None) -> str:
+    def computed_state(self, stale_minutes: int) -> str:
         if self.state != "active":
             return self.state
         if not self.heartbeat:
             return "inactive"
-        now = now or utc_now()
-        age = (now - parse_heartbeat(self.heartbeat)).total_seconds()
+        age = (utc_now() - parse_heartbeat(self.heartbeat)).total_seconds()
         if age > stale_minutes * 60:
             return "inactive"
         return "active"
@@ -119,13 +114,9 @@ class Status:
             if not path:
                 continue
             kept.append(FileEntry(path=path, status=entry.status, ranges=entry.ranges, count=entry.count))
-        extra = 0
+        files = [entry.to_dict() for entry in kept[:max_files]]
         if len(kept) > max_files:
-            extra = len(kept) - max_files
-            kept = kept[:max_files]
-        files = [entry.to_dict() for entry in kept]
-        if extra:
-            files.append({"path": "...", "status": "more", "count": extra, "ranges": []})
+            files.append({"path": "...", "status": "more", "count": len(kept) - max_files, "ranges": []})
         return {
             "schema": 1,
             "tool": self.tool,
@@ -139,23 +130,37 @@ class Status:
             "files": files,
         }
 
+    @classmethod
+    def from_data(cls, data: dict[str, Any]) -> Status:
+        return cls(
+            login=str(data.get("login") or ""),
+            goal=clean_goal(str(data.get("goal") or "")),
+            state=str(data.get("state") or "active"),
+            heartbeat=str(data.get("heartbeat") or ""),
+            role=data.get("role"),
+            tool=str(data.get("tool") or "agent"),
+            base=str(data.get("base") or "main"),
+            session=str(data.get("session") or ""),
+            files=[
+                FileEntry.from_dict(item)
+                for item in data.get("files") or []
+                if isinstance(item, dict) and "path" in item
+            ],
+        )
+
 
 def render_files(files: list[FileEntry]) -> str:
     parts = []
     for entry in files:
         if entry.status == "more":
-            parts.append(f"… {entry.count or 0} more")
-            continue
-        if entry.status == "planned" or not entry.ranges:
-            label = f"`{entry.path}`"
-            if entry.status == "planned":
-                label += " (planned)"
-            parts.append(label)
-            continue
-        ranges = ", ".join(
-            f"L{a}" if a == b else f"L{a}–{b}" for a, b in entry.ranges
-        )
-        parts.append(f"`{entry.path}` {ranges}")
+            parts.append(f"… {entry.count} more")
+        elif entry.status == "planned":
+            parts.append(f"`{entry.path}` (planned)")
+        elif entry.ranges:
+            ranges = ", ".join(f"L{a}" if a == b else f"L{a}–{b}" for a, b in entry.ranges)
+            parts.append(f"`{entry.path}` {ranges}")
+        else:
+            parts.append(f"`{entry.path}`")
     return " · ".join(parts) if parts else "—"
 
 
@@ -167,15 +172,7 @@ def render_block(status: Status, max_files: int = 50, stale_minutes: int = 20) -
         who += f" ({status.role})"
     who += f" · {status.tool}"
     icon = STATE_ICONS.get(shown_state, shown_state)
-    files = [
-        FileEntry(
-            path=str(item.get("path", "")),
-            status=str(item.get("status", "touched")),
-            ranges=item.get("ranges") or [],
-            count=item.get("count"),
-        )
-        for item in data["files"]
-    ]
+    files = [FileEntry.from_dict(item) for item in data["files"]]
     payload = escape_json_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
     lines = [
         BEGIN,
@@ -193,49 +190,25 @@ def render_block(status: Status, max_files: int = 50, stale_minutes: int = 20) -
 
 
 def parse_block(body: str) -> Status | None:
-    if not body or BEGIN not in body or END not in body:
+    if BEGIN not in body or END not in body:
         return None
     match = DATA_RE.search(body)
     if not match:
         return None
-    raw = match.group(1).strip()
     try:
-        data = json.loads(raw)
+        data = json.loads(match.group(1))
     except json.JSONDecodeError:
         return None
     if not isinstance(data, dict) or data.get("schema") != 1:
         return None
-    files = []
-    for item in data.get("files") or []:
-        if not isinstance(item, dict) or "path" not in item:
-            continue
-        files.append(
-            FileEntry(
-                path=str(item.get("path", "")),
-                status=str(item.get("status", "touched")),
-                ranges=item.get("ranges") or [],
-                count=item.get("count"),
-            )
-        )
-    return Status(
-        login=str(data.get("login") or ""),
-        goal=clean_goal(str(data.get("goal") or "")),
-        state=str(data.get("state") or "active"),
-        heartbeat=str(data.get("heartbeat") or ""),
-        role=data.get("role"),
-        tool=str(data.get("tool") or "agent"),
-        base=str(data.get("base") or "main"),
-        session=str(data.get("session") or ""),
-        files=files,
-    )
+    return Status.from_data(data)
 
 
 def splice_body(existing: str, block: str) -> str:
-    text = existing or ""
-    if BEGIN in text and END in text:
-        start = text.index(BEGIN)
-        stop = text.index(END) + len(END)
-        return text[:start] + block + text[stop:]
-    if not text:
+    if BEGIN in existing and END in existing:
+        start = existing.index(BEGIN)
+        stop = existing.index(END) + len(END)
+        return existing[:start] + block + existing[stop:]
+    if not existing:
         return block + "\n"
-    return block + "\n\n" + text
+    return block + "\n\n" + existing

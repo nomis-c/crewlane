@@ -18,9 +18,9 @@ NOTICE_MARKER = "<!-- crewlane:notice -->"
 
 
 def _comment_details(finding: Finding) -> list[str]:
-    lines = [f"  - {detail}" for detail in finding.detail_lines or [] if not detail.startswith("their goal:")]
+    lines = [f"  - {detail}" for detail in finding.detail_lines if not detail.startswith("their goal:")]
     if finding.kind == "lines":
-        lines.append(f'  - their goal: "{visible_goal(finding.goal or "")}"')
+        lines.append(f'  - their goal: "{visible_goal(finding.goal)}"')
     return lines
 
 
@@ -28,7 +28,7 @@ def render_findings_comment(
     findings: list[Finding],
     *,
     own_login: str,
-    own_pr: int | None,
+    own_pr: int,
     marker: str = MARKER,
 ) -> str:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -48,11 +48,8 @@ def render_findings_comment(
             lines.extend(_comment_details(finding))
         lines.append("")
         lines.append("Stop and ask your human before continuing. After they agree: `crewlane ack <path>`.")
-    who = f"@{own_login}"
-    if own_pr:
-        who += f" on PR #{own_pr}"
     lines.append("")
-    lines.append(f"_Updated {now} by crewlane for {who}._")
+    lines.append(f"_Updated {now} by crewlane for @{own_login} on PR #{own_pr}._")
     return "\n".join(lines) + "\n"
 
 
@@ -63,11 +60,7 @@ def _without_updated_line(body: str) -> str:
 
 
 def upsert_marked_comment(client: GitHubClient, number: int, marker: str, body: str, *, create: bool) -> str:
-    existing = None
-    for comment in client.list_comments(number):
-        if marker in (comment.body or ""):
-            existing = comment
-            break
+    existing = next((comment for comment in client.list_comments(number) if marker in comment.body), None)
     if existing is None:
         if not create:
             return "skipped"
@@ -89,10 +82,7 @@ def publish_findings(
 ) -> tuple[list[str], str]:
     warnings = [f for f in findings if f.level == "WARNING"]
     body = render_findings_comment(warnings, own_login=own_login, own_pr=own_pr)
-    if warnings:
-        action = upsert_marked_comment(client, own_pr, MARKER, body, create=True)
-    else:
-        action = upsert_marked_comment(client, own_pr, MARKER, body, create=False)
+    action = upsert_marked_comment(client, own_pr, MARKER, body, create=bool(warnings))
 
     # Tell the other live PR once per new finding, on its own comment.
     # Their findings comment is the list they published; this notice must not replace it.

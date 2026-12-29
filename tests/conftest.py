@@ -7,6 +7,9 @@ from pathlib import Path
 
 import pytest
 
+from crewlane.gh import FakeGitHub, PullRequest, set_client_factory
+from crewlane.status import FileEntry, Status, render_block
+
 
 def git(cwd: Path, *args: str) -> str:
     proc = subprocess.run(
@@ -19,11 +22,45 @@ def git(cwd: Path, *args: str) -> str:
     return proc.stdout
 
 
+def live_pr(
+    path: str,
+    ranges: list,
+    *,
+    number: int = 12,
+    login: str = "bob",
+    head: str = "agent/bob/work",
+) -> PullRequest:
+    """Another person's live PR, as their crewlane publishes it."""
+    status = Status(
+        login=login,
+        goal=f"{login} work",
+        heartbeat="2026-12-18T13:04:00Z",
+        files=[FileEntry(path=path, status="touched", ranges=ranges)],
+    )
+    return PullRequest(
+        number=number,
+        title=f"[agent] {login}",
+        url=f"https://github.com/acme/demo/pull/{number}",
+        is_draft=True,
+        head=head,
+        base="main",
+        body=render_block(status),
+        author=login,
+        labels=["agent-live"],
+    )
+
+
 @pytest.fixture(autouse=True)
 def clean_agent_env(monkeypatch):
     """The tests may run inside a coding agent; its variables must not leak in."""
     for name in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "GROK_SESSION_ID", "CREWLANE_OFF"):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def no_background_workers(monkeypatch):
+    """A spawned worker is a separate process, so it would call the real gh."""
+    monkeypatch.setattr("crewlane.hooks.spawn_detached", lambda *args, **kwargs: None)
 
 
 @pytest.fixture
@@ -50,8 +87,6 @@ def repo(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def fake_gh():
-    from crewlane.gh import FakeGitHub, set_client_factory
-
     client = FakeGitHub(login="alice", owner="acme", name="demo")
     set_client_factory(lambda: client)
     yield client

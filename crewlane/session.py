@@ -7,8 +7,8 @@ from pathlib import Path
 
 from crewlane.agents import current_agent
 from crewlane.config import Config
-from crewlane.gitops import current_branch, merge_ranges, touched_files
 from crewlane.gh import GitHubClient, GitHubError, PullRequest
+from crewlane.gitops import merge_ranges, touched_files
 from crewlane.overlap import Finding, findings_for_path
 from crewlane.state import Session
 from crewlane.status import FileEntry, Status, render_block, splice_body, utc_now
@@ -19,22 +19,15 @@ def heartbeat() -> str:
 
 
 def collect_files(cfg: Config, session: Session, root: Path) -> list[FileEntry]:
-    touched = touched_files(cfg.base, cfg.ignore, cwd=root)
-    session.touched = {path: ranges for path, ranges in touched.items()}
-    entries: list[FileEntry] = []
-    seen = set()
-    for path, ranges in touched.items():
-        entries.append(FileEntry(path=path, status="touched", ranges=ranges))
-        seen.add(path)
-    for path in session.planned:
-        if path not in seen:
-            entries.append(FileEntry(path=path, status="planned", ranges=[]))
-    return entries
+    session.touched = touched_files(cfg.base, cfg.ignore, cwd=root)
+    touched = [FileEntry(path=path, ranges=ranges) for path, ranges in session.touched.items()]
+    planned = [FileEntry(path=path, status="planned") for path in session.planned if path not in session.touched]
+    return touched + planned
 
 
-def make_status(cfg: Config, ident: dict, session: Session, files: list[FileEntry]) -> Status:
+def render_status(cfg: Config, ident: dict, session: Session, files: list[FileEntry]) -> str:
     agent, session_id = current_agent()
-    return Status(
+    status = Status(
         login=ident["login"],
         role=ident["role"],
         goal=session.goal,
@@ -45,45 +38,18 @@ def make_status(cfg: Config, ident: dict, session: Session, files: list[FileEntr
         tool=agent or "agent",
         files=files,
     )
+    return render_block(status, max_files=cfg.max_files, stale_minutes=cfg.stale_minutes)
 
 
-def render_status(cfg: Config, ident: dict, session: Session, files: list[FileEntry]) -> str:
-    return render_block(
-        make_status(cfg, ident, session, files),
-        max_files=cfg.max_files,
-        stale_minutes=cfg.stale_minutes,
-    )
-
-
-def publish(
-    client: GitHubClient,
-    cfg: Config,
-    ident: dict,
-    session: Session,
-    root: Path,
-    *,
-    published: str | None = None,
-    goal: str | None = None,
-) -> Status:
+def publish(client: GitHubClient, cfg: Config, ident: dict, session: Session, root: Path) -> None:
     """Write the session's status block. This is the only place a PR body is updated."""
-    if goal is not None:
-        session.goal = goal
-    if published is not None:
-        session.set_published(published)
-    elif session.live:
-        session.set_published("active")
     files = collect_files(cfg, session, root)
-    status = make_status(cfg, ident, session, files)
     if not session.pr:
-        return status
-    pr = client.pr_for_branch(session.branch or current_branch(root))
+        return
+    pr = client.pr_for_branch(session.branch)
     body = pr.body if pr else ""
-    client.edit_pr_body(
-        int(session.pr),
-        splice_body(body, render_block(status, max_files=cfg.max_files, stale_minutes=cfg.stale_minutes)),
-    )
+    client.edit_pr_body(session.pr, splice_body(body, render_status(cfg, ident, session, files)))
     session.last_sync = time.time()
-    return status
 
 
 def current_findings(
@@ -98,16 +64,16 @@ def current_findings(
     """Findings for the lines already changed, and with include_pending also for an edit the gate refused."""
     found: list[Finding] = []
     for path in paths:
-        own_ranges = session.touched.get(path) or []
+        own_ranges = session.touched.get(path, [])
         if include_pending:
-            own_ranges = merge_ranges([*own_ranges, *(session.pending_ranges.get(path) or [])])
+            own_ranges = merge_ranges([*own_ranges, *session.pending_ranges.get(path, [])])
         found.extend(
             findings_for_path(
                 path,
                 cfg,
                 board,
                 own_pr=session.pr,
-                own_role=ident.get("role"),
+                own_role=ident["role"],
                 own_ranges=own_ranges,
             )
         )
@@ -115,7 +81,7 @@ def current_findings(
 
 
 def tracked_paths(session: Session) -> list[str]:
-    return list(dict.fromkeys([*session.planned, *session.touched.keys()]))
+    return list(dict.fromkeys([*session.planned, *session.touched]))
 
 
 def create_agent_pr(

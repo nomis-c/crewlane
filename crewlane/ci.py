@@ -23,7 +23,7 @@ def _comment_body(rows: list[tuple[str, list[str]]], base: str) -> str:
         lines.append("| with | files |")
         lines.append("|---|---|")
         for label, files in rows:
-            file_text = ", ".join(f"`{name}`" for name in files) if files else "—"
+            file_text = ", ".join(f"`{name}`" for name in files)
             lines.append(f"| {label} | {file_text} |")
     lines.append("")
     lines.append(f"_Updated {now} by the crewlane workflow._")

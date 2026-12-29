@@ -9,7 +9,7 @@ from crewlane.board import board_age, fetch_board, load_cached_board
 from crewlane.config import load_config
 from crewlane.findings import publish_findings
 from crewlane.gh import get_client
-from crewlane.gitops import current_branch, repo_root
+from crewlane.gitops import GitError, current_branch, repo_root
 from crewlane.identity import resolve_identity
 from crewlane.session import collect_files, current_findings, publish, tracked_paths
 from crewlane.state import append_bg_log, file_lock, load_state, save_state, shared_dir
@@ -18,10 +18,9 @@ from crewlane.state import append_bg_log, file_lock, load_state, save_state, sha
 def run_bg() -> int:
     try:
         root = repo_root()
-    except Exception:
+    except GitError:
         return 0
-    lock_path = shared_dir(root) / "lock"
-    with file_lock(lock_path, blocking=False) as acquired:
+    with file_lock(shared_dir(root) / "lock") as acquired:
         if not acquired:
             return 0
         try:
@@ -46,18 +45,16 @@ def _run_bg_locked(root: Path) -> None:
         return
 
     collect_files(cfg, session, root)
-    due = (not session.last_sync) or (time.time() - float(session.last_sync) >= cfg.sync_interval)
-    if due:
+    if time.time() - session.last_sync >= cfg.sync_interval:
         publish(client, cfg, ident, session, root)
         append_bg_log("status synced", root)
 
-    board, _ = load_cached_board(root)
-    findings = current_findings(cfg, ident, session, board, tracked_paths(session))
+    findings = current_findings(cfg, ident, session, load_cached_board(root), tracked_paths(session))
     warnings = [f for f in findings if f.level == "WARNING"]
     if warnings and session.pr:
         keys, action = publish_findings(
             client,
-            own_pr=int(session.pr),
+            own_pr=session.pr,
             own_login=ident["login"],
             findings=warnings,
             commented_keys=session.commented_keys,

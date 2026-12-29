@@ -4,12 +4,14 @@ from pathlib import Path
 
 import pytest
 
+from crewlane import bg
 from crewlane.board import fetch_board
 from crewlane.cli import main
 from crewlane.config import load_config
-from crewlane.gh import PullRequest
+from crewlane.gitops import current_branch
 from crewlane.hooks import run_hook
-from crewlane.status import FileEntry, Status, render_block
+from crewlane.state import load_state
+from conftest import live_pr
 
 
 def hook(repo: Path, monkeypatch, event: dict, capsys) -> tuple[int, str]:
@@ -36,6 +38,11 @@ def go_live(repo: Path, fake_gh, monkeypatch, capsys):
     capsys.readouterr()
 
 
+def seed_other(repo: Path, fake_gh, path: str, ranges: list) -> None:
+    fake_gh.seed_pr(live_pr(path, ranges))
+    fetch_board(fake_gh, load_config(repo), cwd=repo)
+
+
 def test_not_live_denies(repo: Path, fake_gh, monkeypatch, capsys):
     code, out = hook(repo, monkeypatch, edit_event(repo, "app/http.py"), capsys)
     assert code == 2
@@ -53,28 +60,7 @@ def test_live_without_findings_allows(repo: Path, fake_gh, monkeypatch, capsys):
 
 def test_unacked_finding_denies_then_ack_allows(repo: Path, fake_gh, monkeypatch, capsys):
     go_live(repo, fake_gh, monkeypatch, capsys)
-    other = PullRequest(
-        number=12,
-        title="[agent] other",
-        url="https://github.com/acme/demo/pull/12",
-        is_draft=True,
-        head="agent/bob/work",
-        base="main",
-        body=render_block(
-            Status(
-                login="bob",
-                role="B",
-                goal="Web search",
-                heartbeat="2026-12-18T13:04:00Z",
-                files=[FileEntry(path="README.md", status="touched", ranges=[[1, 1]])],
-            )
-        ),
-        author="bob",
-        labels=["agent-live"],
-    )
-    fake_gh.seed_pr(other)
-    cfg = load_config(repo)
-    fetch_board(fake_gh, cfg, cwd=repo)
+    seed_other(repo, fake_gh, "README.md", [[1, 1]])
 
     code, out = hook(repo, monkeypatch, edit_event(repo, "README.md"), capsys)
     assert code == 2
@@ -89,26 +75,7 @@ def test_unacked_finding_denies_then_ack_allows(repo: Path, fake_gh, monkeypatch
 def test_gate_level_lines_lets_hint_through(repo: Path, fake_gh, monkeypatch, capsys):
     go_live(repo, fake_gh, monkeypatch, capsys)
     (repo / ".crewlane.toml").write_text('gate_level = "lines"\nrequire_claim = true\n', encoding="utf-8")
-    other = PullRequest(
-        number=12,
-        title="[agent] other",
-        url="https://github.com/acme/demo/pull/12",
-        is_draft=True,
-        head="agent/bob/work",
-        base="main",
-        body=render_block(
-            Status(
-                login="bob",
-                goal="other lines",
-                heartbeat="2026-12-18T13:04:00Z",
-                files=[FileEntry(path="README.md", status="touched", ranges=[[1, 1]])],
-            )
-        ),
-        author="bob",
-        labels=["agent-live"],
-    )
-    fake_gh.seed_pr(other)
-    fetch_board(fake_gh, load_config(repo), cwd=repo)
+    seed_other(repo, fake_gh, "README.md", [[1, 1]])
     # Own ranges empty vs their 1-1: no line overlap, so HINT only.
     code, out = hook(repo, monkeypatch, edit_event(repo, "README.md"), capsys)
     assert code == 0
@@ -136,30 +103,6 @@ def test_absolute_path_inside_repo_is_checked(repo: Path, fake_gh, monkeypatch, 
     code, out = hook(repo, monkeypatch, edit_event(repo, str(repo / "README.md")), capsys)
     assert code == 2
     assert "not live" in json.loads(out)["reason"]
-
-
-def seed_other(repo: Path, fake_gh, path: str, ranges: list) -> None:
-    fake_gh.seed_pr(
-        PullRequest(
-            number=12,
-            title="[agent] other",
-            url="https://github.com/acme/demo/pull/12",
-            is_draft=True,
-            head="agent/bob/work",
-            base="main",
-            body=render_block(
-                Status(
-                    login="bob",
-                    goal="Web search",
-                    heartbeat="2026-12-18T13:04:00Z",
-                    files=[FileEntry(path=path, status="touched", ranges=ranges)],
-                )
-            ),
-            author="bob",
-            labels=["agent-live"],
-        )
-    )
-    fetch_board(fake_gh, load_config(repo), cwd=repo)
 
 
 def replace_event(repo: Path, old: str, new: str) -> dict:
@@ -219,7 +162,6 @@ def test_shell_commands_keep_the_refused_edit(repo: Path, fake_gh, monkeypatch, 
     event = replace_event(repo, "line 45\n", "mine\n")
     assert hook(repo, monkeypatch, event, capsys)[0] == 2
 
-    monkeypatch.setattr("crewlane.hooks.spawn_detached", lambda *a, **k: None)
     assert main(["check", "app/http.py"]) == 20
     shell = {"cwd": str(repo), "toolName": "Bash", "toolInput": {"command": "crewlane check app/http.py"}}
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(shell)))
@@ -234,17 +176,12 @@ def test_refused_edit_is_forgotten_once_the_file_is_edited(repo: Path, fake_gh, 
     seed_other(repo, fake_gh, "app/http.py", [[40, 50]])
     hook(repo, monkeypatch, replace_event(repo, "line 45\n", "mine\n"), capsys)
 
-    monkeypatch.setattr("crewlane.hooks.spawn_detached", lambda *a, **k: None)
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(edit_event(repo, "app/http.py"))))
     assert run_hook("post-tool-use") == 0
     assert main(["check", "app/http.py"]) == 10
 
 
 def test_background_sync_keeps_an_ack_made_meanwhile(repo: Path, fake_gh, monkeypatch, capsys):
-    from crewlane import bg
-    from crewlane.gitops import current_branch
-    from crewlane.state import load_state
-
     go_live(repo, fake_gh, monkeypatch, capsys)
     seed_other(repo, fake_gh, "app/http.py", [[40, 50]])
     real = bg.current_findings

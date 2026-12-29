@@ -4,12 +4,7 @@ import pytest
 
 from crewlane.config import Config
 from crewlane.gitops import parse_diff_ranges, path_ignored, ranges_after_edit, touched_files
-
-
-def git(cwd: Path, *args: str) -> str:
-    import subprocess
-
-    return subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True, check=True).stdout
+from conftest import git
 
 
 def test_hunk_with_count():

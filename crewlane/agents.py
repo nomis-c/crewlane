@@ -17,12 +17,12 @@ PATH_KEYS = (
 )
 
 
-def is_claude_event(event: dict | None) -> bool:
+def is_claude_event(event: dict) -> bool:
     """Claude Code sends hook_event_name, Grok Build sends hookEventName."""
-    return bool(event) and "hook_event_name" in event
+    return "hook_event_name" in event
 
 
-def deny_output(event: dict | None, reason: str) -> str:
+def deny_output(event: dict, reason: str) -> str:
     if is_claude_event(event):
         return json.dumps(
             {

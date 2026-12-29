@@ -21,8 +21,8 @@ Collaboration works once the files from `crewlane init` are on `main` and each p
 
 Each person, on their own machine, in the repo root:
 
-1. `gh auth login` with a token that can access `repo`. Then `gh auth status`.
-2. `uv tool install git+https://github.com/nomis-c/crewlane` or `pipx install git+https://github.com/nomis-c/crewlane`. Then `which crewlane` and `crewlane --help` must work. The hooks call `crewlane` from PATH.
+1. Install the [GitHub CLI](https://cli.github.com) `gh` (Windows: `winget install GitHub.cli`, macOS: `brew install gh`). Then `gh auth login` with a token that can access `repo`. Then `gh auth status`.
+2. `uv tool install git+https://github.com/nomis-c/crewlane` or `pipx install git+https://github.com/nomis-c/crewlane`. Then `which crewlane` (PowerShell: `Get-Command crewlane`) and `crewlane --help` must work. The hooks call `crewlane` from PATH.
 3. Claude Code: start it in the repo and accept the workspace trust question. Grok Build: trust the repo's hooks once with `/hooks-trust`, or start with `grok --trust`.
 4. Put the real GitHub logins under `[people]` in `.crewlane.toml`. One person can do this for everyone in one commit.
 

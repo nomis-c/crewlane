@@ -8,8 +8,8 @@ It never commits or pushes the agent's work. The only commit it makes is an empt
 
 One person runs `crewlane init` in the project repo and gets the generated files onto `main`. Each person does this once:
 
-1. Run `gh auth login` (a token with `repo` scope), then check with `gh auth status`.
-2. Run `uv tool install git+https://github.com/nomis-c/crewlane` (or `pipx install git+https://github.com/nomis-c/crewlane`), then check `which crewlane` and `crewlane --help`. The hooks need `crewlane` on the PATH.
+1. Install the [GitHub CLI](https://cli.github.com) `gh` (Windows: `winget install GitHub.cli`, macOS: `brew install gh`). Run `gh auth login` (a token with `repo` scope), then check with `gh auth status`.
+2. Run `uv tool install git+https://github.com/nomis-c/crewlane` (or `pipx install git+https://github.com/nomis-c/crewlane`), then check `which crewlane` (PowerShell: `Get-Command crewlane`) and `crewlane --help`. The hooks need `crewlane` on the PATH.
 3. Claude Code: start it in the repo and accept the workspace trust question. Grok Build: trust the repo's hooks once with `/hooks-trust`, or start with `grok --trust`.
 4. Fill in your login under `[people]` in `.crewlane.toml`. One person can do it for everyone, in one commit.
 
